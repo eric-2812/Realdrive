@@ -6,10 +6,11 @@
 // Coordinate frame: X east, Y up, Z south, metres, origin at the centre of the
 // selection, heights relative to the ground at the origin.
 
-import { ShapeUtils, Vector2 } from 'three';
 import { makeProjection } from './geo.js';
 import { MeshSet } from './mesh.js';
 import { SegmentIndex, pointInPolygon } from './spatial.js';
+import { buildTerrain } from './terrain.js';
+import { addBuilding } from './buildings.js';
 
 import { CHUNK } from './constants.js';
 export { CHUNK };
@@ -486,57 +487,52 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
 
   const meshes = new MeshSet();
 
+  // --- Buildings to place (needed first: the terrain gets finer around them) ------
+  const placed = [];
+  const bldIdx = new SegmentIndex(16);
+  if (o.buildings) {
+    const keep = inner(4);
+    const [sx, sz] = o.start ? proj.toXZ(o.start[0], o.start[1]) : mainLine ? mainLine[0] : [0, 0];
+    let list = osm.buildings;
+    if (list.length > o.maxBuildings) {
+      // Too many to keep the track light: keep the ones nearest the start.
+      const d2 = (b) => {
+        const [x, z] = proj.toXZ(b.pts[0][0], b.pts[0][1]);
+        return (x - sx) ** 2 + (z - sz) ** 2;
+      };
+      list = list.map((b) => [d2(b), b]).sort((a, b) => a[0] - b[0]).slice(0, Math.round(o.maxBuildings * 1.15)).map((e) => e[1]);
+    }
+    for (const bld of list) {
+      if (placed.length >= o.maxBuildings) break;
+      const outer = dedupe(bld.pts.map(([la, lo]) => proj.toXZ(la, lo)), 0.2);
+      if (outer.length < 3) continue;
+      if (!outer.every(([x, z]) => keep(x, z))) continue;
+      // Footprints often touch the pavement; skip only those that reach well into a road.
+      if (outer.some(([x, z]) => edgeDist(x, z, 2) < -1)) continue;
+      const holes = (bld.holes || []).map((h) => dedupe(h.map(([la, lo]) => proj.toXZ(la, lo)), 0.2));
+      placed.push({ outer, holes, tags: bld.tags || {}, id: bld.id });
+      for (const ring of [outer, ...holes]) bldIdx.addPolyline([...ring, ring[0]], null);
+    }
+  }
+
   // --- Terrain ------------------------------------------------------------------
   onProgress('terrain');
   const cell = o.terrainCell > 0 ? o.terrainCell : Math.min(14, Math.max(3, Math.sqrt(selArea / 500000)));
-  plateau = Math.max(1, cell * 0.75);
-  const perChunk = Math.max(1, Math.round(CHUNK / cell));
-  const cx0 = Math.floor(bounds.x0 / CHUNK), cx1 = Math.floor(bounds.x1 / CHUNK);
-  const cz0 = Math.floor(bounds.z0 / CHUNK), cz1 = Math.floor(bounds.z1 / CHUNK);
-  let terrainTris = 0;
-  const photoChunks = new Map();
-  for (let cz = cz0; cz <= cz1; cz++) {
-    for (let cx = cx0; cx <= cx1; cx++) {
-      const ox = cx * CHUNK, oz = cz * CHUNK;
-      const step = CHUNK / perChunk;
-      const n = perChunk + 1;
-      const quads = [];
-      for (let j = 0; j < perChunk; j++) {
-        for (let i = 0; i < perChunk; i++) {
-          const mx = ox + (i + 0.5) * step, mz = oz + (j + 0.5) * step;
-          if (inRegion(mx, mz) && !inTunnel(mx, mz)) quads.push(j * perChunk + i);
-        }
-      }
-      if (!quads.length) continue;
-      const vid = new Int32Array(n * n).fill(-1);
-      const mat = o.photo ? `photo_${cx}_${cz}` : 'grass';
-      if (o.photo) photoChunks.set(mat, { cx, cz });
-      const b = meshes.reserve(mat, 'GRASS', cx + ',' + cz, n * n);
-      const v = (i, j) => {
-        const k = j * n + i;
-        if (vid[k] < 0) {
-          const x = ox + i * step, z = oz + j * step;
-          // Photo: the chunk's texture spans it exactly (north at the top). Grass: tiled every 12 m.
-          vid[k] = o.photo
-            ? b.vertex(x, groundAt(x, z), z, i / perChunk, 1 - j / perChunk)
-            : b.vertex(x, groundAt(x, z), z, x / 12, -z / 12);
-        }
-        return vid[k];
-      };
-      for (const q of quads) {
-        const i = q % perChunk, j = (q / perChunk) | 0;
-        const a = v(i, j), bb = v(i + 1, j), c = v(i, j + 1), d = v(i + 1, j + 1);
-        if ((i + j) & 1) {
-          triUp(b, a, bb, d);
-          triUp(b, a, d, c);
-        } else {
-          triUp(b, a, bb, c);
-          triUp(b, bb, d, c);
-        }
-        terrainTris += 2;
-      }
-    }
-  }
+  const terrain = buildTerrain({
+    bounds,
+    cell,
+    inRegion,
+    skip: inTunnel,
+    ground: groundAt,
+    needsDetail: (x, z, r) => edgeDist(x, z, r) < r || bldIdx.nearestDist(x, z, r) < r,
+    onGrid: (fineStep) => (plateau = Math.max(1, fineStep * 0.75 + 0.3)),
+    meshes,
+    photo: o.photo,
+    triUp,
+  });
+  const photoChunks = terrain.photoChunks;
+  const terrainTris = terrain.tris;
+  const heightAt = terrain.heightAt;
 
   // --- Road ribbons, tunnel tubes and bridge railings ------------------------------
   onProgress('ribbons');
@@ -620,68 +616,22 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
 
   // --- Buildings -------------------------------------------------------------------
   let buildingCount = 0;
-  if (o.buildings) {
+  if (placed.length) {
     onProgress('buildings');
-    const keep = inner(4);
-    const [sx, sz] = o.start ? proj.toXZ(o.start[0], o.start[1]) : mainLine ? mainLine[0] : [0, 0];
-    let list = osm.buildings;
-    if (list.length > o.maxBuildings) {
-      // Too many to keep the track light: keep the ones nearest the start.
-      const d2 = (b) => {
-        const [x, z] = proj.toXZ(b.pts[0][0], b.pts[0][1]);
-        return (x - sx) ** 2 + (z - sz) ** 2;
-      };
-      list = list.map((b) => [d2(b), b]).sort((a, b) => a[0] - b[0]).slice(0, Math.round(o.maxBuildings * 1.15)).map((e) => e[1]);
-    }
-    for (const bld of list) {
-      if (buildingCount >= o.maxBuildings) break;
-      let poly = dedupe(bld.pts.map(([la, lo]) => proj.toXZ(la, lo)), 0.2);
-      if (poly.length > 2 && Math.hypot(poly[0][0] - poly.at(-1)[0], poly[0][1] - poly.at(-1)[1]) < 0.3) poly.pop();
-      if (poly.length < 3) continue;
-      const a = polygonArea(poly);
-      if (Math.abs(a) < 8) continue;
-      if (!poly.every(([x, z]) => keep(x, z))) continue;
-      if (poly.some(([x, z]) => edgeDist(x, z, 2) < 0.5)) continue;
-      if (a > 0) poly = poly.slice().reverse(); // walls below assume clockwise (in X-Z)
-      buildingCount++;
-      const seed = hash(bld.id || buildingCount);
-      const height = buildingHeight(bld.tags || {}, seed);
-      const grounds = poly.map(([x, z]) => groundAt(x, z));
-      const base = Math.min(...grounds) - 0.4;
-      const top = Math.max(...grounds) + height;
-      const isHouse = /^(house|detached|semidetached_house|bungalow|farm|residential|terrace|cabin|hut)$/.test(bld.tags?.building || '');
-      const wallMat = ['wall_a', 'wall_b', 'wall_c'][Math.floor(seed * 3)];
-      const roofMat = isHouse && seed > 0.35 ? 'roof_tiles' : 'roof_flat';
-      const ck = chunkOf(poly[0][0], poly[0][1]);
-      const wb = meshes.reserve(wallMat, 'WALL', ck, poly.length * 4);
-      let run = 0;
-      for (let i = 0; i < poly.length; i++) {
-        const [x1, z1] = poly[i];
-        const [x2, z2] = poly[(i + 1) % poly.length];
-        const len = Math.hypot(x2 - x1, z2 - z1);
-        const u1 = run / 4, u2 = (run + len) / 4;
-        run += len;
-        const v0 = 0, v1 = (top - base) / 3.2;
-        const p0 = wb.vertex(x1, base, z1, u1, v0);
-        const p1 = wb.vertex(x2, base, z2, u2, v0);
-        const p2 = wb.vertex(x2, top, z2, u2, v1);
-        const p3 = wb.vertex(x1, top, z1, u1, v1);
-        wb.tri(p0, p1, p2);
-        wb.tri(p0, p2, p3);
-      }
-      // Roofs take the aerial photo when the whole roof lies in one chunk: real roof colours.
-      const pcx = Math.floor(poly[0][0] / CHUNK), pcz = Math.floor(poly[0][1] / CHUNK);
-      const photoMat = `photo_${pcx}_${pcz}`;
-      const usePhoto = o.photo && photoChunks.has(photoMat) && poly.every(([x, z]) => Math.floor(x / CHUNK) === pcx && Math.floor(z / CHUNK) === pcz);
-      const rb = meshes.reserve(usePhoto ? photoMat : roofMat, null, ck, poly.length);
-      const contour = poly.map(([x, z]) => new Vector2(x, z));
-      const faces = ShapeUtils.triangulateShape(contour, []);
-      const first = rb.vertexCount;
-      for (const [x, z] of poly) {
-        if (usePhoto) rb.vertex(x, top, z, (x - pcx * CHUNK) / CHUNK, 1 - (z - pcz * CHUNK) / CHUNK);
-        else rb.vertex(x, top, z, x / 4, -z / 4);
-      }
-      for (const [i0, i1, i2] of faces) triUp(rb, first + i0, first + i1, first + i2);
+    for (const p of placed) {
+      const ok = addBuilding({
+        outer: p.outer,
+        holes: p.holes,
+        tags: p.tags,
+        seed: hash(p.id || buildingCount + 1),
+        meshes,
+        heightAt,
+        photo: o.photo,
+        photoChunks,
+        triUp,
+        chunkOf,
+      });
+      if (ok) buildingCount++;
     }
   }
 
@@ -693,8 +643,10 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     const spots = [];
     for (const [la, lo] of osm.trees) spots.push(proj.toXZ(la, lo));
     const rand = rng(1234567);
+    const conifer = [];
     for (const f of osm.forests) {
       const poly = f.pts.map(([la, lo]) => proj.toXZ(la, lo));
+      const leaf = f.tags?.leaf_type;
       if (poly.length < 3) continue;
       const area = Math.abs(polygonArea(poly));
       let want = Math.min(4000, Math.floor(area / 90));
@@ -712,20 +664,25 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
         const x = x0 + rand() * (x1 - x0), z = z0 + rand() * (z1 - z0);
         if (pointInPolygon(x, z, poly)) {
           spots.push([x, z]);
+          conifer.push(leaf === 'needleleaved' ? 1 : leaf === 'broadleaved' ? 0 : rand() < 0.5 ? 1 : 0);
           want--;
         }
       }
     }
     const UP = [0, 1, 0];
-    for (const [x, z] of spots) {
+    const singles = osm.trees.length; // the first spots are individual OSM trees (broadleaf)
+    for (let si = 0; si < spots.length; si++) {
+      const [x, z] = spots[si];
       if (treeCount >= o.maxTrees) break;
+      if (bldIdx.segs.length && bldIdx.nearestDist(x, z, 2) < 2) continue;
       if (!keep(x, z) || edgeDist(x, z, 4) < 2.5) continue;
       treeCount++;
       const r = hash(Math.floor(x * 7) * 31 + Math.floor(z * 7));
-      const h = 7 + r * 7;
-      const w = h * 0.55;
-      const y = groundAt(x, z) - 0.2;
-      const b = meshes.reserve('tree', null, chunkOf(x, z), 16);
+      const isConifer = si >= singles && conifer[si - singles] === 1;
+      const h = isConifer ? 9 + r * 9 : 6 + r * 7;
+      const w = h * (isConifer ? 0.42 : 0.62);
+      const y = heightAt(x, z) - 0.25; // on the terrain mesh, not the ideal ground
+      const b = meshes.reserve(isConifer ? 'tree_conifer' : 'tree_broad', null, chunkOf(x, z), 16);
       const ang = r * Math.PI;
       for (let q = 0; q < 2; q++) {
         const a = ang + (q * Math.PI) / 2;
@@ -778,20 +735,6 @@ function countRuns(kinds, kind) {
   let n = 0;
   for (let i = 0; i < kinds.length; i++) if (kinds[i] === kind && kinds[i - 1] !== kind) n++;
   return n;
-}
-
-function buildingHeight(tags, seed) {
-  const h = parseFloat(tags.height);
-  if (h > 1 && h < 400) return h;
-  const levels = parseFloat(tags['building:levels']);
-  if (levels > 0 && levels < 120) return levels * 3.2 + 1;
-  const type = tags.building || 'yes';
-  if (/^(garage|garages|shed|carport|hut|kiosk|roof)$/.test(type)) return 3 + seed;
-  if (/^(house|detached|semidetached_house|bungalow|cabin|terrace|farm)$/.test(type)) return 5.5 + seed * 2.5;
-  if (/^(apartments|hotel|office)$/.test(type)) return 12 + seed * 9;
-  if (/^(church|cathedral)$/.test(type)) return 14 + seed * 6;
-  if (/^(industrial|warehouse|commercial|retail|supermarket|barn)$/.test(type)) return 7 + seed * 4;
-  return 6 + seed * 4;
 }
 
 /** Row-major 4x4 matrix (DirectX convention, translation in the last row). */

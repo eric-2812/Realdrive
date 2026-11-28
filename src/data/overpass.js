@@ -31,7 +31,10 @@ export function buildQuery({ box, route, corridor }, { buildings = true, trees =
     // Parking aisles and driveways are countless in cities and add nothing to drive on.
     `way["highway"~"^(${HIGHWAYS})$"]["area"!="yes"]["service"!~"^(parking_aisle|driveway|drive-through)$"]${f};`,
   ];
-  if (buildings) parts.push(`way["building"]${f};`);
+  if (buildings) {
+    parts.push(`way["building"]${f};`);
+    parts.push(`relation["building"]["type"="multipolygon"]${f};`);
+  }
   if (trees) {
     parts.push(`way["landuse"="forest"]${f};`);
     parts.push(`way["natural"="wood"]${f};`);
@@ -40,10 +43,55 @@ export function buildQuery({ box, route, corridor }, { buildings = true, trees =
   return `[out:json][timeout:180];(${parts.join('')});out geom qt;`;
 }
 
+/** Join way pieces end to end into closed rings. */
+export function assembleRings(pieces) {
+  const same = (a, b) => Math.abs(a[0] - b[0]) < 1e-7 && Math.abs(a[1] - b[1]) < 1e-7;
+  const left = pieces.filter((p) => p.length >= 2).map((p) => p.slice());
+  const rings = [];
+  while (left.length) {
+    let ring = left.shift();
+    let grew = true;
+    while (!same(ring[0], ring.at(-1)) && grew) {
+      grew = false;
+      for (let i = 0; i < left.length; i++) {
+        const p = left[i];
+        if (same(ring.at(-1), p[0])) ring = ring.concat(p.slice(1));
+        else if (same(ring.at(-1), p.at(-1))) ring = ring.concat(p.slice(0, -1).reverse());
+        else continue;
+        left.splice(i, 1);
+        grew = true;
+        break;
+      }
+    }
+    if (ring.length >= 4 && same(ring[0], ring.at(-1))) rings.push(ring);
+  }
+  return rings;
+}
+
+function inRing([la, lo], ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [ai, oi] = ring[i], [aj, oj] = ring[j];
+    if (oi > lo !== oj > lo && la < ((aj - ai) * (lo - oi)) / (oj - oi) + ai) inside = !inside;
+  }
+  return inside;
+}
+
 export function parseOverpass(json) {
   const out = { roads: [], buildings: [], forests: [], trees: [] };
   for (const el of json.elements || []) {
     const tags = el.tags || {};
+    if (el.type === 'relation') {
+      // Multipolygon buildings (big or complex ones, courtyards as inner rings).
+      if (!tags.building || !el.members) continue;
+      const ring = (role) => assembleRings(el.members.filter((m) => m.type === 'way' && m.role === role && m.geometry).map((m) => m.geometry.filter(Boolean).map((g) => [g.lat, g.lon])));
+      const outers = ring('outer'), inners = ring('inner');
+      outers.forEach((o, k) => {
+        const holes = inners.filter((h) => inRing(h[0], o));
+        out.buildings.push({ id: el.id * 10 + k, tags, pts: o, holes });
+      });
+      continue;
+    }
     if (el.type === 'node') {
       if (tags.natural === 'tree') out.trees.push([el.lat, el.lon]);
       continue;

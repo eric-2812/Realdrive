@@ -33,11 +33,11 @@ Después búscalo en modo Práctica.
 | | |
 |---|---|
 | Foto aérea real | El suelo y los tejados llevan la ortofoto real de la zona (hasta 25 cm por píxel), comprimida en DXT1. Se usa la mejor fuente abierta del país: PNOA (España, CC BY 4.0), IGN (Francia, Licence Ouverte), USGS NAIP (EE. UU., dominio público); en el resto del mundo, Esri World Imagery (solo uso personal). |
-| Terreno | Malla con el relieve real (Terrain Tiles de AWS: SRTM, NED y otros), aplanada bajo las carreteras y con taludes suaves a los lados. Superficie física `GRASS`. |
+| Terreno | Malla adaptativa: fina (~1,5 m) junto a carreteras y edificios y gruesa en el resto, sin grietas. El terreno nunca queda por encima del asfalto. Relieve real (Terrain Tiles de AWS: SRTM, NED y otros), aplanada bajo las carreteras y con taludes suaves a los lados. Superficie física `GRASS`. |
 | Carreteras | Asfalto con líneas o sin ellas según el tipo de vía, caminos de tierra (`DIRT`), anchos según `width`/`lanes` de OSM. |
 | Túneles y puentes | Detectados con las etiquetas `tunnel`/`bridge` de OSM: el túnel va recto bajo la montaña, con paredes y techo; los puentes llevan barandillas. |
-| Edificios | Huellas reales de OSM, altura por `height`/`building:levels` o por tipo. Paredes con colisión. |
-| Árboles | Árboles sueltos de OSM y bosques (`landuse=forest`, `natural=wood`). |
+| Edificios | Huellas reales de OSM (también multipolígonos con patios), altura por `height`/`building:levels` o por tipo. Fachadas por tipo (viviendas con contraventanas o balcones, ladrillo, oficinas acristaladas, naves, piedra, casas), planta baja con escaparates o portales, ventanas enteras en cada pared, tejados a dos aguas, a cuatro aguas o piramidales (según `roof:shape`) y apoyados en el terreno. Paredes con colisión. |
+| Árboles | Árboles sueltos de OSM y bosques (`landuse=forest`, `natural=wood`), coníferas o frondosas según `leaf_type`, apoyados en la malla del terreno. |
 | Salida | Parrilla y boxes (`AC_START_n`, `AC_PIT_n`), vuelta rápida y línea de tiempo. |
 | Extras | `ui_track.json`, imagen de vista previa, contorno, minimapa (`map.png` + `map.ini`) y `surfaces.ini`. |
 

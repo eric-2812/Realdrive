@@ -263,3 +263,95 @@ test('photo mode gives each terrain chunk (and roofs) its own photo texture', ()
   assert.ok(model.textures.some((x) => x.name.startsWith('rd_photo_')));
   assert.match(pkg.files['README_REALDRIVE.txt'], /Test imagery/);
 });
+
+// Height of the terrain mesh under (x, z), searching triangles through a grid bucket.
+function terrainLookup(meshes) {
+  const cells = new Map();
+  const B = 8;
+  for (const m of meshes) {
+    const p = m.positions;
+    for (let i = 0; i < m.indices.length; i += 3) {
+      const t = [m.indices[i] * 3, m.indices[i + 1] * 3, m.indices[i + 2] * 3];
+      const xs = t.map((k) => p[k]), zs = t.map((k) => p[k + 2]);
+      for (let gx = Math.floor(Math.min(...xs) / B); gx <= Math.floor(Math.max(...xs) / B); gx++)
+        for (let gz = Math.floor(Math.min(...zs) / B); gz <= Math.floor(Math.max(...zs) / B); gz++) {
+          const k = gx + ',' + gz;
+          if (!cells.has(k)) cells.set(k, []);
+          cells.get(k).push([p, ...t]);
+        }
+    }
+  }
+  return (x, z) => {
+    let best = null;
+    for (const [p, a, b, c] of cells.get(Math.floor(x / B) + ',' + Math.floor(z / B)) || []) {
+      const d = (p[b + 2] - p[c + 2]) * (p[a] - p[c]) + (p[c] - p[b]) * (p[a + 2] - p[c + 2]);
+      if (Math.abs(d) < 1e-9) continue;
+      const l1 = ((p[b + 2] - p[c + 2]) * (x - p[c]) + (p[c] - p[b]) * (z - p[c + 2])) / d;
+      const l2 = ((p[c + 2] - p[a + 2]) * (x - p[c]) + (p[a] - p[c]) * (z - p[c + 2])) / d;
+      const l3 = 1 - l1 - l2;
+      if (l1 >= -1e-6 && l2 >= -1e-6 && l3 >= -1e-6) {
+        const y = l1 * p[a + 1] + l2 * p[b + 1] + l3 * p[c + 1];
+        if (best === null || y > best) best = y;
+      }
+    }
+    return best;
+  };
+}
+
+test('terrain never covers the road, even across a 60% side slope', () => {
+  const steep = { heightAt: (lat, lon) => 0.6 * proj.toXZ(lat, lon)[1] + 8 * Math.sin(proj.toXZ(lat, lon)[0] / 40) };
+  const route = [ll(-300, 0), ll(-100, 10), ll(100, -10), ll(300, 0)];
+  const t = buildTrack({ route, dem: steep, osm: { roads: [] } }, { corridor: 80, buildings: false, trees: false });
+  const ground = terrainLookup(t.meshes.filter((m) => m.surface === 'GRASS'));
+  let checked = 0, worst = -Infinity;
+  for (const m of t.meshes.filter((m) => m.surface === 'ROAD')) {
+    const p = m.positions;
+    // every road vertex except the outer shoulder edge (which deliberately dips)
+    for (let i = 0; i < p.length; i += 3) {
+      const g = ground(p[i], p[i + 2]);
+      if (g === null) continue;
+      const sect = (i / 3) % 4;
+      if (sect === 0 || sect === 3) continue;
+      worst = Math.max(worst, g - p[i + 1]);
+      checked++;
+    }
+  }
+  assert.ok(checked > 300, 'checked ' + checked);
+  assert.ok(worst < 0, `terrain pokes ${worst.toFixed(3)} m above the road`);
+  console.log('    deepest terrain-to-road gap', worst.toFixed(3), 'm over', checked, 'road vertices');
+});
+
+test('houses get pitched roofs; buildings and trees sit on the terrain mesh', () => {
+  const [n, w] = ll(-200, -200), [s, e] = ll(200, 200);
+  const house = { id: 77, tags: { building: 'house' }, pts: [ll(40, 60), ll(52, 60), ll(52, 68), ll(40, 68), ll(40, 60)] };
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, osm: { ...osm, buildings: [house] } }, { start: ll(0, 50) });
+  const roof = t.meshes.find((m) => m.material === 'roof_tiles');
+  assert.ok(roof, 'tiled pitched roof');
+  const ys = [];
+  for (let i = 1; i < roof.positions.length; i += 3) ys.push(roof.positions[i]);
+  assert.ok(Math.max(...ys) - Math.min(...ys) > 2, 'roof has a ridge');
+  assert.ok(t.meshes.some((m) => m.material.startsWith('fac_house')), 'house facade');
+  const ground = terrainLookup(t.meshes.filter((m) => m.surface === 'GRASS'));
+  for (const m of t.meshes.filter((m) => m.material.startsWith('tree_'))) {
+    // each quad starts with its two base vertices; the trunk is halfway between them
+    for (let i = 0; i < m.positions.length; i += 12) {
+      const x = (m.positions[i] + m.positions[i + 3]) / 2, z = (m.positions[i + 2] + m.positions[i + 5]) / 2;
+      const g = ground(x, z);
+      if (g !== null) assert.ok(Math.abs(m.positions[i + 1] + 0.25 - g) < 0.05, `tree base ${m.positions[i + 1].toFixed(2)} vs mesh ${g.toFixed(2)}`);
+    }
+  }
+});
+
+test('multipolygon rings are joined from pieces', async () => {
+  const { assembleRings, parseOverpass } = await import('../src/data/overpass.js');
+  const rings = assembleRings([[[0, 0], [0, 1]], [[1, 1], [0, 1]], [[1, 1], [1, 0], [0, 0]]]);
+  assert.equal(rings.length, 1);
+  assert.equal(rings[0].length, 5);
+  const g = (pts) => pts.map(([lat, lon]) => ({ lat, lon }));
+  const o = parseOverpass({ elements: [{ type: 'relation', id: 5, tags: { building: 'yes', type: 'multipolygon' }, members: [
+    { type: 'way', role: 'outer', geometry: g([[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]) },
+    { type: 'way', role: 'inner', geometry: g([[0.4, 0.4], [0.4, 0.6], [0.6, 0.6], [0.4, 0.4]]) },
+  ] }] });
+  assert.equal(o.buildings.length, 1);
+  assert.equal(o.buildings[0].holes.length, 1);
+});

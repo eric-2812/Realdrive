@@ -281,7 +281,7 @@ async function build() {
       const photoLi = log(t('stPhoto', src.name, 0, track.photoChunks.length));
       try {
         const photos = await runImagery(
-          { chunks: track.photoChunks, center: track.center, source: sourceKey, size, zoom, previewSize: track.photoChunks.length > 200 ? 128 : 256 },
+          { chunks: track.photoChunks, center: track.center, source: sourceKey, size, zoom, previewSize: track.photoChunks.length > 200 ? 128 : track.photoChunks.length > 50 ? 256 : 512 },
           (d, n) => (photoLi.textContent = t('stPhoto', src.name, d, n)),
         );
         if (signal.aborted) throw new DOMException('Aborted', 'AbortError');

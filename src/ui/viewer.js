@@ -54,8 +54,7 @@ export class Viewer {
       tex.anisotropy = 8;
       out[name] = new THREE.MeshLambertMaterial({
         map: tex,
-        alphaTest: name === 'tree' ? 0.5 : 0,
-        side: THREE.FrontSide,
+        alphaTest: name.startsWith('tree') ? 0.5 : 0,
       });
     }
     return out;
