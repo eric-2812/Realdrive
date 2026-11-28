@@ -355,3 +355,36 @@ test('multipolygon rings are joined from pieces', async () => {
   assert.equal(o.buildings.length, 1);
   assert.equal(o.buildings[0].holes.length, 1);
 });
+
+test('OSM download: split into pieces, retries busy servers, survives missing extras', async () => {
+  const { splitSelection, runQuery, fetchOsm, ENDPOINTS } = await import('../src/data/overpass.js');
+  // 50 km² box -> pieces of at most ~6 km²
+  const pieces = splitSelection({ box: { south: 41.37, west: 2.125, north: 41.432, east: 2.21 } });
+  assert.ok(pieces.length >= 8 && pieces.length <= 12, 'pieces ' + pieces.length);
+  // 15 km route -> 3 stretches that share their end points
+  const route = Array.from({ length: 151 }, (_, i) => [42.5, 1.5 + i * 0.0012]);
+  const rp = splitSelection({ route, corridor: 200 });
+  assert.equal(rp.length, 3);
+  assert.deepEqual(rp[0].route.at(-1), rp[1].route[0]);
+  // Two busy servers, then success.
+  let calls = 0;
+  const flaky = async () => (++calls <= 2 ? { ok: false, status: 502 } : { ok: true, json: async () => ({ elements: [] }) });
+  const retries = [];
+  await runQuery('x', { fetchImpl: flaky, onRetry: (n, host) => retries.push(host), pause: async () => {} });
+  assert.equal(calls, 3);
+  assert.equal(retries.length, 2);
+  // Everything down: a clear error after three rounds over every server.
+  calls = 0;
+  await assert.rejects(runQuery('x', { fetchImpl: async () => { calls++; throw new TypeError('Failed to fetch'); }, pause: async () => {} }), (e) => e.code === 'OSM_BUSY');
+  assert.equal(calls, ENDPOINTS.length * 3);
+  // Buildings fail but roads arrive: the download still succeeds, flagged.
+  const road = { type: 'way', id: 1, tags: { highway: 'primary' }, geometry: [{ lat: 0, lon: 0 }, { lat: 0, lon: 0.001 }] };
+  const statuses = [];
+  const run = async (q) => {
+    if (q.includes('building')) { const e = new Error('busy'); e.code = 'OSM_BUSY'; throw e; }
+    return { elements: [road] };
+  };
+  const out = await fetchOsm({ box: { south: 0, west: 0, north: 0.01, east: 0.01 } }, { buildings: true, trees: true }, { run, onStatus: (s) => statuses.push(s) });
+  assert.equal(out.roads.length, 1);
+  assert.ok(statuses.some((s) => s.extrasFailed));
+});

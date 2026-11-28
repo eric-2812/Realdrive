@@ -238,7 +238,18 @@ async function build() {
     const dataSel = route ? { route, corridor } : { box: sel.box };
     // Roads are always fetched: even a lone road needs them to find its bridges and tunnels.
     const li = log(t('stOsm'));
-    const osm = await fetchOsm(dataSel, { buildings: ui.buildings.checked, trees: ui.trees.checked }, { signal, log: (m) => log(m) });
+    let retryLi = null;
+    const osm = await fetchOsm(dataSel, { buildings: ui.buildings.checked, trees: ui.trees.checked }, {
+      signal,
+      onStatus: (st) => {
+        if (st.stage) li.textContent = t(st.stage === 'roads' ? 'stOsmRoads' : 'stOsmExtras', st.done, st.total);
+        else if (st.retry) {
+          retryLi = retryLi || log('');
+          retryLi.textContent = t('osmRetry', st.retry);
+        } else if (st.extrasFailed) log(t('osmNoExtras'), 'err');
+      },
+    });
+    retryLi?.remove();
     li.textContent = t('stOsmDone', osm.roads.length, osm.buildings.length);
     // An area with no streets can't become a track: stop before downloading the terrain.
     if (!route && !osm.roads.length) throw new Error('There are no roads in the selection.');

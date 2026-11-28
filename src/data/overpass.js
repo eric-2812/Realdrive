@@ -1,11 +1,23 @@
 // OpenStreetMap data through the public Overpass API (free, no key).
+//
+// Public servers reject big queries when they are busy (HTTP 429 / 502 / 504), so the
+// selection is downloaded in small pieces, roads first, rotating between servers and
+// retrying with a pause. Buildings and trees are optional: if they can't be fetched the
+// track is still built.
 
-const ENDPOINTS = [
+import { withTimeout } from './net.js';
+
+export const ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://z.overpass-api.de/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
+const PIECE_KM2 = 6; // area pieces
+const PIECE_KM = 5; // route pieces
+const REQUEST_MS = 90000;
 
 const HIGHWAYS =
   'motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|track|' +
@@ -19,7 +31,7 @@ function thin(pts, max) {
   return out;
 }
 
-export function buildQuery({ box, route, corridor }, { buildings = true, trees = true } = {}) {
+export function buildQuery({ box, route, corridor }, { roads = true, buildings = true, trees = true } = {}) {
   let f;
   if (route) {
     const coords = thin(route, 250).map(([la, lo]) => `${la.toFixed(6)},${lo.toFixed(6)}`).join(',');
@@ -27,10 +39,9 @@ export function buildQuery({ box, route, corridor }, { buildings = true, trees =
   } else {
     f = `(${box.south.toFixed(6)},${box.west.toFixed(6)},${box.north.toFixed(6)},${box.east.toFixed(6)})`;
   }
-  const parts = [
-    // Parking aisles and driveways are countless in cities and add nothing to drive on.
-    `way["highway"~"^(${HIGHWAYS})$"]["area"!="yes"]["service"!~"^(parking_aisle|driveway|drive-through)$"]${f};`,
-  ];
+  const parts = [];
+  // Parking aisles and driveways are countless in cities and add nothing to drive on.
+  if (roads) parts.push(`way["highway"~"^(${HIGHWAYS})$"]["area"!="yes"]["service"!~"^(parking_aisle|driveway|drive-through)$"]${f};`);
   if (buildings) {
     parts.push(`way["building"]${f};`);
     parts.push(`relation["building"]["type"="multipolygon"]${f};`);
@@ -40,7 +51,7 @@ export function buildQuery({ box, route, corridor }, { buildings = true, trees =
     parts.push(`way["natural"="wood"]${f};`);
     parts.push(`node["natural"="tree"]${f};`);
   }
-  return `[out:json][timeout:180];(${parts.join('')});out geom qt;`;
+  return `[out:json][timeout:90];(${parts.join('')});out geom qt;`;
 }
 
 /** Join way pieces end to end into closed rings. */
@@ -106,27 +117,118 @@ export function parseOverpass(json) {
   return out;
 }
 
-export async function fetchOsm(selection, features, { signal, log = () => {} } = {}) {
-  const query = buildQuery(selection, features);
-  let lastErr;
-  for (const url of ENDPOINTS) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        body: 'data=' + encodeURIComponent(query),
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        signal,
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      return parseOverpass(json);
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      lastErr = e;
-      log(`Overpass ${new URL(url).host}: ${e.message}`);
+/** Split a selection into pieces small enough for busy public servers. */
+export function splitSelection(sel) {
+  if (sel.box) {
+    const { south, west, north, east } = sel.box;
+    const h = (north - south) * 111.32;
+    const w = (east - west) * 111.32 * Math.cos((((south + north) / 2) * Math.PI) / 180);
+    const n = Math.max(1, Math.ceil(Math.sqrt((w * h) / PIECE_KM2)));
+    const nx = Math.max(1, Math.round(n * Math.sqrt(w / h || 1))), ny = Math.max(1, Math.ceil((n * n) / nx));
+    const out = [];
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      out.push({ box: { south: south + ((north - south) * j) / ny, north: south + ((north - south) * (j + 1)) / ny, west: west + ((east - west) * i) / nx, east: west + ((east - west) * (i + 1)) / nx } });
     }
+    return out;
+  }
+  // Route: consecutive stretches of about PIECE_KM, overlapping by one point.
+  const pts = sel.route, out = [];
+  let start = 0, len = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const dy = (pts[i][0] - pts[i - 1][0]) * 111.32, dx = (pts[i][1] - pts[i - 1][1]) * 111.32 * Math.cos((pts[i][0] * Math.PI) / 180);
+    len += Math.hypot(dx, dy);
+    if (len >= PIECE_KM || i === pts.length - 1) {
+      out.push({ route: pts.slice(start, i + 1), corridor: sel.corridor });
+      start = i;
+      len = 0;
+    }
+  }
+  return out.length ? out : [sel];
+}
+
+let preferred = 0; // index of the server that answered last
+
+/** Run one query, rotating between servers, with up to three rounds of retries. */
+export async function runQuery(query, { signal, onRetry = () => {}, fetchImpl = fetch, pause = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let attempt = 0, lastErr;
+  for (let round = 0; round < 3; round++) {
+    for (let k = 0; k < ENDPOINTS.length; k++) {
+      const idx = (preferred + k) % ENDPOINTS.length;
+      const url = ENDPOINTS[idx];
+      try {
+        const res = await fetchImpl(url, {
+          method: 'POST',
+          body: 'data=' + encodeURIComponent(query),
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          signal: withTimeout(signal, REQUEST_MS),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const json = await res.json();
+        // Overpass reports its own timeouts / memory limits as a 200 with a remark.
+        if (json.remark && /error|timed out|out of memory/i.test(json.remark) && !(json.elements || []).length) throw new Error(json.remark);
+        preferred = idx;
+        return json;
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        lastErr = e;
+        onRetry(++attempt, new URL(url).host, e.message);
+      }
+    }
+    await pause(4000 * (round + 1));
   }
   const err = new Error('OpenStreetMap servers are busy (' + (lastErr?.message || 'error') + '). Try again in a minute.');
   err.code = 'OSM_BUSY';
   throw err;
+}
+
+function merge(into, part, seen) {
+  for (const key of ['roads', 'buildings', 'forests']) {
+    for (const it of part[key]) {
+      const id = key + it.id;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      into[key].push(it);
+    }
+  }
+  for (const t of part.trees) {
+    const id = 't' + t[0].toFixed(7) + ',' + t[1].toFixed(7);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    into.trees.push(t);
+  }
+}
+
+/**
+ * Download roads (required), then buildings and trees (optional), piece by piece.
+ * onStatus({stage: 'roads' | 'extras', done, total}) / ({retry, host}) / ({extrasFailed: true})
+ */
+export async function fetchOsm(selection, features, { signal, onStatus = () => {}, run = runQuery } = {}) {
+  const pieces = splitSelection(selection);
+  const out = { roads: [], buildings: [], forests: [], trees: [] };
+  const seen = new Set();
+  const onRetry = (n, host) => onStatus({ retry: n, host });
+  // Two requests at a time: public Overpass servers allow two slots per user.
+  const stage = async (name, opts) => {
+    let next = 0, done = 0;
+    onStatus({ stage: name, done: 0, total: pieces.length });
+    const worker = async () => {
+      while (next < pieces.length) {
+        const piece = pieces[next++];
+        const json = await run(buildQuery(piece, opts), { signal, onRetry });
+        merge(out, parseOverpass(json), seen);
+        onStatus({ stage: name, done: ++done, total: pieces.length });
+      }
+    };
+    await Promise.all([worker(), worker()]);
+  };
+  await stage('roads', { roads: true, buildings: false, trees: false });
+  if (features.buildings || features.trees) {
+    try {
+      await stage('extras', { roads: false, buildings: features.buildings, trees: features.trees });
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      onStatus({ extrasFailed: true });
+    }
+  }
+  return out;
 }
