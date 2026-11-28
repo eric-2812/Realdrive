@@ -69,12 +69,33 @@ export class Viewer {
     this.dirty = true;
   }
 
-  show(track) {
+  /** Materials for aerial-photo chunks, from the small preview copies. */
+  photoMaterial(name, preview) {
+    if (!this.photos) this.photos = new Map();
+    if (this.photos.has(name)) return this.photos.get(name);
+    const tex = new THREE.DataTexture(preview.data, preview.w, preview.h, THREE.RGBAFormat);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 8;
+    tex.needsUpdate = true;
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    this.photos.set(name, mat);
+    return mat;
+  }
+
+  show(track, previews = {}) {
     this.stopTour();
     for (const c of [...this.group.children]) {
       this.group.remove(c);
       if (c.geometry !== this.markGeo) c.geometry?.dispose();
     }
+    for (const mat of this.photos?.values() || []) {
+      mat.map.dispose();
+      mat.dispose();
+    }
+    this.photos = new Map();
     for (const m of track.meshes) {
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
@@ -82,7 +103,8 @@ export class Viewer {
       g.setAttribute('uv', new THREE.BufferAttribute(m.uvs, 2));
       g.setIndex(new THREE.BufferAttribute(m.indices, 1));
       g.computeBoundingSphere();
-      this.group.add(new THREE.Mesh(g, this.materials[m.material]));
+      const mat = this.materials[m.material] || (previews[m.material] ? this.photoMaterial(m.material, previews[m.material]) : this.materials.grass);
+      this.group.add(new THREE.Mesh(g, mat));
     }
     // Start grid: small red markers.
     if (!this.markGeo) {

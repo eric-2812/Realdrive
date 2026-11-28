@@ -26,8 +26,8 @@ export async function reverseGeocode(lat, lon) {
     const url = `https://nominatim.openstreetmap.org/reverse?format=json&zoom=10&lat=${lat}&lon=${lon}`;
     const res = await fetch(url, { headers: { 'Accept-Language': 'en' }, signal: withTimeout(null, 6000) });
     const a = (await res.json()).address || {};
-    return { country: a.country || '', city: a.city || a.town || a.village || a.county || '' };
+    return { country: a.country || '', city: a.city || a.town || a.village || a.county || '', code: a.country_code || '' };
   } catch {
-    return { country: '', city: '' };
+    return { country: '', city: '', code: '' };
   }
 }

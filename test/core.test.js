@@ -230,3 +230,36 @@ test('tunnels go straight through hills; bridges stay level', () => {
     assert.ok(Math.abs(main.h[i] - main.h[i - 1]) / run < 0.21);
   }
 });
+
+test('DXT1 compression keeps photos recognisable', async () => {
+  const { compressDXT1, decodeDXT1, encodeDDSDXT1 } = await import('../src/core/dxt.js');
+  const w = 64, h = 64, rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    rgba[i] = x * 4; rgba[i + 1] = y * 4; rgba[i + 2] = 128 + Math.round(60 * Math.sin(x / 5)); rgba[i + 3] = 255;
+  }
+  const back = decodeDXT1(compressDXT1(rgba, w, h), w, h);
+  let err = 0;
+  for (let i = 0; i < rgba.length; i += 4) err += Math.abs(back[i] - rgba[i]) + Math.abs(back[i + 1] - rgba[i + 1]) + Math.abs(back[i + 2] - rgba[i + 2]);
+  assert.ok(err / (w * h * 3) < 6, 'mean error ' + (err / (w * h * 3)).toFixed(2));
+  const dds = encodeDDSDXT1(rgba, w, h);
+  assert.equal(String.fromCharCode(...dds.subarray(84, 88)), 'DXT1');
+  // 64², 32², 16², 8², 4², 2², 1² -> blocks: 256 + 64 + 16 + 4 + 1 + 1 + 1
+  assert.equal(dds.length, 128 + (256 + 64 + 16 + 4 + 1 + 1 + 1) * 8);
+});
+
+test('photo mode gives each terrain chunk (and roofs) its own photo texture', () => {
+  const [n, w] = ll(-300, -300), [s, e] = ll(300, 300);
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, osm }, { photo: true, trees: false });
+  assert.ok(t.photoChunks.length >= 4);
+  const grass = t.meshes.filter((m) => m.surface === 'GRASS');
+  assert.ok(grass.every((m) => /^photo_-?\d+_-?\d+$/.test(m.material)));
+  for (const m of grass) for (const u of m.uvs) assert.ok(u >= -1e-6 && u <= 1 + 1e-6, 'uv inside the chunk texture');
+  assert.ok(t.meshes.some((m) => m.surface === null && m.material.startsWith('photo_')), 'roof uses the photo');
+  const textures = { ...fakeTextures };
+  for (const c of t.photoChunks) textures[`rd_photo_${c.cx}_${c.cz}.dds`] = new Uint8Array([1]);
+  const pkg = packageTrack(t, { name: 'Photo', imageryCredit: 'Test imagery' }, { textures });
+  const model = readKn5(pkg.files['content/tracks/rd_photo/rd_photo.kn5']);
+  assert.ok(model.textures.some((x) => x.name.startsWith('rd_photo_')));
+  assert.match(pkg.files['README_REALDRIVE.txt'], /Test imagery/);
+});

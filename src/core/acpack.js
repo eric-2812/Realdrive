@@ -37,6 +37,13 @@ export const MATERIALS = {
   tree: { texture: 'rd_tree.dds', shader: 'ksPerPixelAT', alphaTested: true, properties: shading(0.5, 0.35, 0, 1) },
 };
 
+/** Material for an aerial-photo terrain chunk ("photo_<cx>_<cz>"). */
+export function materialSpec(name) {
+  if (MATERIALS[name]) return MATERIALS[name];
+  if (/^photo_-?\d+_-?\d+$/.test(name)) return { texture: `rd_${name}.dds`, properties: shading(0.45, 0.45, 0.02, 4) };
+  return null;
+}
+
 export const SURFACES = [
   { key: 'ROAD', friction: 0.99, damping: 0, dirt: 0, valid: 1, sinH: 0, sinL: 0 },
   { key: 'GRASS', friction: 0.6, damping: 0.1, dirt: 1, valid: 0, sinH: 0.03, sinL: 0.5 },
@@ -109,7 +116,7 @@ DRAWING_SIZE=10
 export function buildScene(track, id) {
   const used = [...new Set(track.meshes.map((m) => m.material))];
   const materials = used.map((name) => {
-    const spec = MATERIALS[name];
+    const spec = materialSpec(name);
     if (!spec) throw new Error('Unknown material ' + name);
     return {
       name: 'rd_' + name,
@@ -148,7 +155,7 @@ export function buildScene(track, id) {
   return {
     root: { name: id, children },
     materials,
-    textureNames: used.map((n) => MATERIALS[n].texture),
+    textureNames: used.map((n) => materialSpec(n).texture),
   };
 }
 
@@ -174,7 +181,8 @@ export function packageTrack(track, meta, assets) {
     name: meta.name || id,
     description:
       meta.description ||
-      `Real-world roads generated with RealDrive from OpenStreetMap data (© OpenStreetMap contributors) and open elevation data.`,
+      `Real-world roads generated with RealDrive from OpenStreetMap data (© OpenStreetMap contributors) and open elevation data.` +
+        (meta.imageryCredit ? ` Aerial imagery: ${meta.imageryCredit}.` : ''),
     tags: ['realdrive', 'openstreetmap', track.stats.mainKm ? 'point to point' : 'open world', 'real road'],
     geotags: [track.center[0].toFixed(5), track.center[1].toFixed(5)],
     country: meta.country || '',
@@ -193,7 +201,7 @@ export function packageTrack(track, meta, assets) {
     [base + 'data/surfaces.ini']: surfacesIni(),
     [base + 'data/map.ini']: mapIni(layout),
     [base + 'ui/ui_track.json']: JSON.stringify(ui, null, 2),
-    'README_REALDRIVE.txt': readme(id, meta.name),
+    'README_REALDRIVE.txt': readme(id, meta.name, meta.imageryCredit),
   };
   if (assets.map) files[base + 'map.png'] = assets.map;
   if (assets.preview) files[base + 'ui/preview.png'] = assets.preview;
@@ -201,7 +209,7 @@ export function packageTrack(track, meta, assets) {
   return { id, files, kn5Size: kn5.length, layout };
 }
 
-function readme(id, name) {
+function readme(id, name, imageryCredit) {
   return `RealDrive - ${name || id}
 =============================================
 
@@ -215,7 +223,7 @@ Install (pick one):
 Then pick the track "${name || id}" in Practice mode.
 
 Map data (c) OpenStreetMap contributors, ODbL. Elevation: Terrain Tiles
-(Mapzen / AWS Open Data; sources include SRTM, NED, ETOPO1 and others).
+(Mapzen / AWS Open Data; sources include SRTM, NED, ETOPO1 and others).${imageryCredit ? `\nAerial imagery: ${imageryCredit}.` : ''}
 Made with RealDrive - free and open source: https://github.com/eric-2812/Realdrive
 `;
 }

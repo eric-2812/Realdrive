@@ -32,6 +32,7 @@ Después búscalo en modo Práctica.
 
 | | |
 |---|---|
+| Foto aérea real | El suelo y los tejados llevan la ortofoto real de la zona (hasta 25 cm por píxel), comprimida en DXT1. Se usa la mejor fuente abierta del país: PNOA (España, CC BY 4.0), IGN (Francia, Licence Ouverte), USGS NAIP (EE. UU., dominio público); en el resto del mundo, Esri World Imagery (solo uso personal). |
 | Terreno | Malla con el relieve real (Terrain Tiles de AWS: SRTM, NED y otros), aplanada bajo las carreteras y con taludes suaves a los lados. Superficie física `GRASS`. |
 | Carreteras | Asfalto con líneas o sin ellas según el tipo de vía, caminos de tierra (`DIRT`), anchos según `width`/`lanes` de OSM. |
 | Túneles y puentes | Detectados con las etiquetas `tunnel`/`bridge` de OSM: el túnel va recto bajo la montaña, con paredes y techo; los puentes llevan barandillas. |
@@ -73,6 +74,8 @@ Estructura:
 - Código: MIT.
 - Mapas: © colaboradores de [OpenStreetMap](https://www.openstreetmap.org/copyright), ODbL. Los circuitos generados contienen datos de OSM, así que si los compartes mantén la atribución (ya va en el `README_REALDRIVE.txt` del zip y en la descripción del circuito).
 - Relieve: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) en AWS Open Data.
+- Foto aérea: PNOA © IGN España (CC BY 4.0), © IGN France (Licence Ouverte Etalab 2.0), USGS The National Map (dominio público) y, fuera de esos países, Esri World Imagery (© Esri, Maxar, Earthstar Geographics; solo uso personal: no compartas en público circuitos hechos con ella). Puedes desactivar la foto aérea en el paso 3.
+- Google Street View no se usa: no es gratuito y sus condiciones no permiten usar sus imágenes en otros juegos.
 - Rutas: [OSRM](https://project-osrm.org/) (servidor de demostración). Búsqueda: [Nominatim](https://nominatim.org/).
 - Las texturas se dibujan por código; no hay imágenes de terceros.
 
@@ -91,6 +94,7 @@ Draw a road or an area on the map; RealDrive builds an Assetto Corsa track with 
 - **Drag and drop** a `.gpx`, `.kml`, `.geojson` or a saved `.realdrive.json` project onto the map.
 - Writes KN5 v5 directly (DDS textures with mipmaps), with physics surfaces, start grid, pits, timing line, minimap and Content Manager previews.
 - Tunnels and bridges come from OSM tags; tunnels get walls and a roof, bridges get railings.
+- Real aerial photos on the ground and roofs: open national orthophotos for Spain (PNOA), France (IGN) and the US (NAIP); Esri World Imagery elsewhere (personal use only).
 
 Run it locally with `npm install && npm run dev`. Tests: `npm test`.
 

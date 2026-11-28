@@ -11,7 +11,8 @@ import { makeProjection } from './geo.js';
 import { MeshSet } from './mesh.js';
 import { SegmentIndex, pointInPolygon } from './spatial.js';
 
-export const CHUNK = 256; // metres; geometry is split into chunks so the game can cull it
+import { CHUNK } from './constants.js';
+export { CHUNK };
 const BLEND = 14; // metres over which terrain blends from road level to natural ground
 const ROAD_UNDER = 0.12; // terrain sits this far below the road surface
 const SHOULDER = 0.7; // width of the sloped edge on each side of a road
@@ -303,6 +304,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     gridSlots: 8,
     maxTrees: 20000,
     maxBuildings: 20000,
+    photo: false, // aerial photo on the ground and roofs (one texture per chunk)
     ...opts,
   };
   const { route, box, dem } = input;
@@ -492,6 +494,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
   const cx0 = Math.floor(bounds.x0 / CHUNK), cx1 = Math.floor(bounds.x1 / CHUNK);
   const cz0 = Math.floor(bounds.z0 / CHUNK), cz1 = Math.floor(bounds.z1 / CHUNK);
   let terrainTris = 0;
+  const photoChunks = new Map();
   for (let cz = cz0; cz <= cz1; cz++) {
     for (let cx = cx0; cx <= cx1; cx++) {
       const ox = cx * CHUNK, oz = cz * CHUNK;
@@ -506,12 +509,17 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       }
       if (!quads.length) continue;
       const vid = new Int32Array(n * n).fill(-1);
-      const b = meshes.reserve('grass', 'GRASS', cx + ',' + cz, n * n);
+      const mat = o.photo ? `photo_${cx}_${cz}` : 'grass';
+      if (o.photo) photoChunks.set(mat, { cx, cz });
+      const b = meshes.reserve(mat, 'GRASS', cx + ',' + cz, n * n);
       const v = (i, j) => {
         const k = j * n + i;
         if (vid[k] < 0) {
           const x = ox + i * step, z = oz + j * step;
-          vid[k] = b.vertex(x, groundAt(x, z), z, x / 12, -z / 12);
+          // Photo: the chunk's texture spans it exactly (north at the top). Grass: tiled every 12 m.
+          vid[k] = o.photo
+            ? b.vertex(x, groundAt(x, z), z, i / perChunk, 1 - j / perChunk)
+            : b.vertex(x, groundAt(x, z), z, x / 12, -z / 12);
         }
         return vid[k];
       };
@@ -661,11 +669,18 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
         wb.tri(p0, p1, p2);
         wb.tri(p0, p2, p3);
       }
-      const rb = meshes.reserve(roofMat, null, ck, poly.length);
+      // Roofs take the aerial photo when the whole roof lies in one chunk: real roof colours.
+      const pcx = Math.floor(poly[0][0] / CHUNK), pcz = Math.floor(poly[0][1] / CHUNK);
+      const photoMat = `photo_${pcx}_${pcz}`;
+      const usePhoto = o.photo && photoChunks.has(photoMat) && poly.every(([x, z]) => Math.floor(x / CHUNK) === pcx && Math.floor(z / CHUNK) === pcz);
+      const rb = meshes.reserve(usePhoto ? photoMat : roofMat, null, ck, poly.length);
       const contour = poly.map(([x, z]) => new Vector2(x, z));
       const faces = ShapeUtils.triangulateShape(contour, []);
       const first = rb.vertexCount;
-      for (const [x, z] of poly) rb.vertex(x, top, z, x / 4, -z / 4);
+      for (const [x, z] of poly) {
+        if (usePhoto) rb.vertex(x, top, z, (x - pcx * CHUNK) / CHUNK, 1 - (z - pcz * CHUNK) / CHUNK);
+        else rb.vertex(x, top, z, x / 4, -z / 4);
+      }
       for (const [i0, i1, i2] of faces) triUp(rb, first + i0, first + i1, first + i2);
     }
   }
@@ -739,6 +754,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     meshes: list,
     spawns,
     outline,
+    photoChunks: [...photoChunks.values()],
     allRoads: roads.map((r) => ({ pts: r.pts, h: Array.from(r.h), kinds: Array.from(r.kinds), width: r.width, main: !!r.main })),
     bounds,
     center: [lat0, lon0],

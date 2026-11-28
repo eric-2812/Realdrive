@@ -16,7 +16,7 @@
 //   strings are u32 byte length + UTF-8 bytes.
 //
 // Coordinates are right-handed, Y up (the same as three.js); front faces are
-// counter-clockwise. UV v is stored flipped (DirectX convention).
+// counter-clockwise. UV v is stored as 1 - v (DirectX convention: v = 0 is the top row).
 
 const enc = new TextEncoder();
 
@@ -131,7 +131,7 @@ function writeNode(w, node) {
       if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
       w.f32(x); w.f32(y); w.f32(z);
       w.f32(normals[i * 3]); w.f32(normals[i * 3 + 1]); w.f32(normals[i * 3 + 2]);
-      w.f32(uvs[i * 2]); w.f32(-uvs[i * 2 + 1]);
+      w.f32(uvs[i * 2]); w.f32(1 - uvs[i * 2 + 1]);
       w.f32(tangents[i * 3]); w.f32(tangents[i * 3 + 1]); w.f32(tangents[i * 3 + 2]);
     }
     w.u32(indices.length);
@@ -238,7 +238,7 @@ export function readKn5(bytes) {
     for (let i = 0; i < vc; i++) {
       positions[i * 3] = f32(); positions[i * 3 + 1] = f32(); positions[i * 3 + 2] = f32();
       normals[i * 3] = f32(); normals[i * 3 + 1] = f32(); normals[i * 3 + 2] = f32();
-      uvs[i * 2] = f32(); uvs[i * 2 + 1] = -f32();
+      uvs[i * 2] = f32(); uvs[i * 2 + 1] = 1 - f32();
       f32(); f32(); f32();
     }
     const ic = u32();

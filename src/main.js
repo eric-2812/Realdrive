@@ -5,6 +5,7 @@ import { fetchOsm } from './data/overpass.js';
 import { fetchElevation } from './data/terrain.js';
 import { reverseGeocode, searchPlace } from './data/geocode.js';
 import { importFile } from './data/fileimport.js';
+import { SOURCES, photoSize, photoZoom, sourceForCountry } from './data/imagery.js';
 import { slugify } from './core/acpack.js';
 
 // The 3D preview, textures and zip code are heavy (three.js, JSZip): load them only when building.
@@ -31,6 +32,7 @@ const ui = {
   side: $('#opt-side'),
   buildings: $('#opt-buildings'),
   trees: $('#opt-trees'),
+  photo: $('#opt-photo'),
   snap: $('#opt-snap'),
 };
 
@@ -194,6 +196,25 @@ function runWorker(payload, transfer, onProgress) {
   });
 }
 
+function runImagery(payload, onProgress) {
+  const worker = new Worker(new URL('./imagery-worker.js', import.meta.url), { type: 'module' });
+  job.worker = worker;
+  return new Promise((resolve, reject) => {
+    job.rejectWorker = reject;
+    worker.onmessage = (e) => {
+      if (e.data.progress) return onProgress(...e.data.progress);
+      worker.terminate();
+      if (e.data.error) reject(new Error(e.data.error));
+      else resolve(e.data.result);
+    };
+    worker.onerror = (e) => {
+      worker.terminate();
+      reject(new Error(e.message || 'Imagery worker failed'));
+    };
+    worker.postMessage(payload);
+  });
+}
+
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
 async function build() {
@@ -231,7 +252,12 @@ async function build() {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     const toolsPromise = loadBuildTools();
     const stageLi = log('');
+    // Country decides the aerial photo source (open national imagery where there is one).
+    const mid = route ? route[Math.floor(route.length / 2)] : [(sel.box.south + sel.box.north) / 2, (sel.box.west + sel.box.east) / 2];
+    const wherePromise = reverseGeocode(mid[0], mid[1]);
+    const usePhoto = ui.photo.checked && typeof OffscreenCanvas !== 'undefined';
     const opts = {
+      photo: usePhoto,
       corridor,
       routeWidth: +ui.width.value,
       sideRoads: ui.side.checked,
@@ -239,9 +265,40 @@ async function build() {
       trees: ui.trees.checked,
       start: sel.start,
     };
-    const track = await runWorker({ route, box: sel.box || null, osm, elevation, opts }, transfer, (stage) => {
-      stageLi.textContent = t('stBuild')[stage] || stage;
-    });
+    const buildPayload = { route, box: sel.box || null, osm, elevation, opts };
+    const onStage = (stage) => (stageLi.textContent = t('stBuild')[stage] || stage);
+    // The elevation tiles are transferred to the worker; keep a copy in case we rebuild without photos.
+    const elevationCopy = usePhoto && elevation ? { zoom: elevation.zoom, tiles: elevation.tiles.map((x) => ({ ...x, heights: x.heights.slice() })) } : null;
+    let track = await runWorker(buildPayload, transfer, onStage);
+    const where = await wherePromise;
+    let previews = {};
+    let imageryCredit = '';
+    if (usePhoto) {
+      const sourceKey = sourceForCountry(where.code);
+      const src = SOURCES[sourceKey];
+      const size = photoSize(track.photoChunks.length);
+      const zoom = photoZoom(track.center[0], 256 / size, src.maxZoom);
+      const photoLi = log(t('stPhoto', src.name, 0, track.photoChunks.length));
+      try {
+        const photos = await runImagery(
+          { chunks: track.photoChunks, center: track.center, source: sourceKey, size, zoom, previewSize: track.photoChunks.length > 200 ? 128 : 256 },
+          (d, n) => (photoLi.textContent = t('stPhoto', src.name, d, n)),
+        );
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        track.photoTextures = photos.textures;
+        previews = photos.previews;
+        imageryCredit = src.credit;
+        if (photos.missing) log(t('photoMissing', photos.missing));
+        if (src.personalOnly) log(t('photoPersonal'));
+      } catch (err) {
+        if (err.name === 'AbortError' || signal.aborted) throw err;
+        console.error(err);
+        photoLi.textContent = t('photoFailed');
+        buildPayload.opts = { ...opts, photo: false };
+        buildPayload.elevation = elevationCopy;
+        track = await runWorker(buildPayload, elevationCopy ? elevationCopy.tiles.map((x) => x.heights.buffer) : [], onStage);
+      }
+    }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     stageLi.textContent = t('stDone', track.stats);
 
@@ -250,14 +307,18 @@ async function build() {
     if (!viewer) viewer = new tools.Viewer($('#viewer'));
     $('[data-tab="3d"]').disabled = false;
     showTab('3d');
-    viewer.show(track);
+    viewer.show(track, previews);
     await nextFrame();
 
     const packLi = log(t('stPack'));
     const name = ui.name.value.trim() || placeName || ui.name.placeholder || 'RealDrive';
-    const where = await reverseGeocode(track.center[0], track.center[1]);
     const [preview, outline, map] = await Promise.all([viewer.snapshot(), tools.outlineImage(track), tools.mapImage(track)]);
-    const pkg = tools.packageTrack(track, { name, ...where }, { textures: tools.materialTextures(), preview, outline, map });
+    const pkg = tools.packageTrack(track, { name, country: where.country, city: where.city, imageryCredit }, {
+      textures: { ...tools.materialTextures(), ...(track.photoTextures || {}) },
+      preview,
+      outline,
+      map,
+    });
     const zip = new tools.JSZip();
     for (const [path, data] of Object.entries(pkg.files)) zip.file(path, data);
     const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
@@ -341,6 +402,7 @@ function projectJson() {
       side: ui.side.checked,
       buildings: ui.buildings.checked,
       trees: ui.trees.checked,
+      photo: ui.photo.checked,
       snap: ui.snap.checked,
     },
   };
@@ -356,7 +418,7 @@ function loadProject(p) {
   if (p.name) ui.name.value = p.name;
   if (o.corridor) ui.corridor.value = o.corridor;
   if (o.width) ui.width.value = o.width;
-  for (const k of ['elevation', 'side', 'buildings', 'trees', 'snap']) if (k in o) ui[k].checked = !!o[k];
+  for (const k of ['elevation', 'side', 'buildings', 'trees', 'photo', 'snap']) if (k in o) ui[k].checked = !!o[k];
   showCorridor();
   showWidth();
   editor.snap = ui.snap.checked;
