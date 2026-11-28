@@ -1,0 +1,853 @@
+// Turns OpenStreetMap data + an elevation model into track geometry.
+//
+// Everything here is pure (no DOM, no network) so it runs in a Web Worker, the main
+// thread or Node tests alike.
+//
+// Coordinate frame: X east, Y up, Z south, metres, origin at the centre of the
+// selection, heights relative to the ground at the origin.
+
+import { ShapeUtils, Vector2 } from 'three';
+import { makeProjection } from './geo.js';
+import { MeshSet } from './mesh.js';
+import { SegmentIndex, pointInPolygon } from './spatial.js';
+
+export const CHUNK = 256; // metres; geometry is split into chunks so the game can cull it
+const BLEND = 14; // metres over which terrain blends from road level to natural ground
+const ROAD_UNDER = 0.12; // terrain sits this far below the road surface
+const SHOULDER = 0.7; // width of the sloped edge on each side of a road
+const TUNNEL_H = 6.5; // height of tunnel tubes
+const MAX_GRADE = 0.2; // steepest slope allowed on the main road (rise / run)
+
+// Road surface materials. `level` decides draw order where roads overlap.
+const STYLES = {
+  motorway: { width: 8, mat: 'asphalt_lines', level: 4 },
+  trunk: { width: 7.5, mat: 'asphalt_lines', level: 4 },
+  primary: { width: 7, mat: 'asphalt_lines', level: 3 },
+  secondary: { width: 6.5, mat: 'asphalt_lines', level: 3 },
+  tertiary: { width: 6, mat: 'asphalt_lines', level: 2 },
+  unclassified: { width: 5.5, mat: 'asphalt', level: 2 },
+  residential: { width: 5.5, mat: 'asphalt', level: 1 },
+  living_street: { width: 4.5, mat: 'asphalt', level: 1 },
+  road: { width: 5, mat: 'asphalt', level: 1 },
+  service: { width: 3.5, mat: 'asphalt', level: 0 },
+  track: { width: 3.2, mat: 'dirt', level: 0 },
+};
+const UNPAVED = /^(unpaved|gravel|fine_gravel|dirt|earth|ground|grass|sand|mud|compacted|pebblestone|woodchips)$/;
+
+export function roadStyle(tags = {}) {
+  const hw = String(tags.highway || 'road');
+  const isLink = hw.endsWith('_link');
+  const base = STYLES[hw.replace('_link', '')] || STYLES.road;
+  let width = isLink ? 5 : base.width;
+  const w = parseFloat(tags.width);
+  const lanes = parseInt(tags.lanes, 10);
+  if (w >= 2 && w <= 30) width = w;
+  else if (lanes >= 1 && lanes <= 8) width = Math.max(3.2, lanes * 3.3);
+  let mat = base.mat;
+  if (tags.surface && UNPAVED.test(tags.surface)) mat = 'dirt';
+  if (hw === 'track' && /^(asphalt|paved|concrete)/.test(tags.surface || '')) mat = 'asphalt';
+  return { width, mat, surface: mat === 'dirt' ? 'DIRT' : 'ROAD', level: base.level };
+}
+
+// ---------------------------------------------------------------------------------
+// Polyline helpers (XZ plane)
+
+function dedupe(pts, eps = 0.3) {
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const p = out[out.length - 1];
+    if (Math.hypot(pts[i][0] - p[0], pts[i][1] - p[1]) > eps) out.push(pts[i]);
+  }
+  return out;
+}
+
+function cumulative(pts) {
+  const d = [0];
+  for (let i = 1; i < pts.length; i++) d.push(d[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  return d;
+}
+
+/** Resample to (nearly) uniform spacing along the arc length. */
+export function resample(pts, step) {
+  if (pts.length < 2) return pts.slice();
+  const d = cumulative(pts);
+  const total = d[d.length - 1];
+  const n = Math.max(1, Math.round(total / step));
+  const out = [];
+  let j = 0;
+  for (let i = 0; i <= n; i++) {
+    const s = (total * i) / n;
+    while (j < d.length - 2 && d[j + 1] < s) j++;
+    const seg = d[j + 1] - d[j] || 1;
+    const t = Math.min(1, Math.max(0, (s - d[j]) / seg));
+    out.push([pts[j][0] + (pts[j + 1][0] - pts[j][0]) * t, pts[j][1] + (pts[j + 1][1] - pts[j][1]) * t]);
+  }
+  return out;
+}
+
+/** Light Laplacian smoothing that keeps the end points fixed. */
+function smoothLine(pts, passes) {
+  let p = pts;
+  for (let k = 0; k < passes; k++) {
+    const q = [p[0]];
+    for (let i = 1; i < p.length - 1; i++) {
+      q.push([(p[i - 1][0] + 2 * p[i][0] + p[i + 1][0]) / 4, (p[i - 1][1] + 2 * p[i][1] + p[i + 1][1]) / 4]);
+    }
+    q.push(p[p.length - 1]);
+    p = q;
+  }
+  return p;
+}
+
+/** Split a polyline into runs where keep(x, z) is true. */
+function splitBy(pts, keep) {
+  const runs = [];
+  let cur = [];
+  for (const p of pts) {
+    if (keep(p[0], p[1])) cur.push(p);
+    else {
+      if (cur.length >= 2) runs.push(cur);
+      cur = [];
+    }
+  }
+  if (cur.length >= 2) runs.push(cur);
+  return runs;
+}
+
+function polygonArea(poly) {
+  let a = 0;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) a += poly[j][0] * poly[i][1] - poly[i][0] * poly[j][1];
+  return a / 2;
+}
+
+function hash(n) {
+  let x = (n | 0) ^ 0x9e3779b9;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+}
+
+function rng(seed) {
+  let s = seed >>> 0 || 1;
+  return () => {
+    s ^= s << 13;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    return (s >>> 0) / 4294967296;
+  };
+}
+
+export const isTunnel = (tags = {}) => /^(yes|building_passage|avalanche_protector)$/.test(tags.tunnel || '');
+export const isBridge = (tags = {}) => !!tags.bridge && tags.bridge !== 'no';
+
+/**
+ * Mark the points of the main road that run over a bridge (1) or through a tunnel (2),
+ * by matching them to OSM ways tagged bridge / tunnel that run in the same direction.
+ */
+export function matchStructures(line, osmRoads, proj) {
+  const kinds = new Uint8Array(line.length);
+  const idx = new SegmentIndex(16);
+  for (const w of osmRoads) {
+    const kind = isTunnel(w.tags) ? 2 : isBridge(w.tags) ? 1 : 0;
+    if (kind) idx.addPolyline(w.pts.map(([la, lo]) => proj.toXZ(la, lo)), { kind });
+  }
+  if (!idx.segs.length) return kinds;
+  for (let i = 0; i < line.length; i++) {
+    const a = line[Math.max(0, i - 1)], c = line[Math.min(line.length - 1, i + 1)];
+    const tl = Math.hypot(c[0] - a[0], c[1] - a[1]) || 1;
+    const tx = (c[0] - a[0]) / tl, tz = (c[1] - a[1]) / tl;
+    const hit = idx.best(line[i][0], line[i][1], 6, (d, s) => {
+      const ax = s.x2 - s.x1, az = s.z2 - s.z1;
+      const cos = Math.abs(ax * tx + az * tz) / (Math.hypot(ax, az) || 1);
+      return cos < 0.75 ? 1e9 : d;
+    });
+    if (hit && hit.score < 1e9) kinds[i] = hit.seg.data.kind;
+  }
+  // Close small gaps, then drop runs too short to matter.
+  for (let i = 1; i < kinds.length - 1; i++) {
+    if (kinds[i]) continue;
+    for (let g = 1; g <= 2; g++) {
+      if (kinds[i - 1] && kinds[i + g] === kinds[i - 1]) {
+        for (let k = 0; k < g; k++) kinds[i + k] = kinds[i - 1];
+        break;
+      }
+    }
+  }
+  for (let i = 0; i < kinds.length; ) {
+    let j = i;
+    while (j + 1 < kinds.length && kinds[j + 1] === kinds[i]) j++;
+    if (kinds[i] && j - i + 1 < 3) kinds.fill(0, i, j + 1);
+    i = j + 1;
+  }
+  return kinds;
+}
+
+/** Height profile of a road: smoothed ground, straight across bridges and tunnels. */
+export function profile(pts, kinds, ground, isMain) {
+  const n = pts.length;
+  const d = cumulative(pts);
+  const h = new Float64Array(n);
+  for (let i = 0; i < n; i++) h[i] = ground(pts[i][0], pts[i][1]);
+  for (let i = 0; i < n; ) {
+    if (!kinds[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < n && kinds[j + 1]) j++; // a tunnel straight onto a bridge counts as one structure
+    const a = i - 1, b = j + 1;
+    if (a >= 0 && b < n) {
+      for (let k = i; k <= j; k++) h[k] = h[a] + ((h[b] - h[a]) * (d[k] - d[a])) / (d[b] - d[a] || 1);
+    } else {
+      // The road starts or ends on the structure, so only one end is known: stay level with it.
+      const level = a < 0 && b >= n ? Math.min(h[0], h[n - 1]) : a < 0 ? h[b] : h[a];
+      for (let k = i; k <= j; k++) h[k] = level;
+    }
+    i = j + 1;
+  }
+  if (isMain) {
+    gradeLimit(h, d, MAX_GRADE);
+    for (let pass = 0; pass < 2; pass++) movingAverage(h, 4);
+    gradeLimit(h, d, MAX_GRADE);
+  }
+  return h;
+}
+
+function gradeLimit(h, d, g) {
+  for (let i = 1; i < h.length; i++) {
+    const m = g * (d[i] - d[i - 1]);
+    h[i] = Math.min(Math.max(h[i], h[i - 1] - m), h[i - 1] + m);
+  }
+  for (let i = h.length - 2; i >= 0; i--) {
+    const m = g * (d[i + 1] - d[i]);
+    h[i] = Math.min(Math.max(h[i], h[i + 1] - m), h[i + 1] + m);
+  }
+}
+
+function movingAverage(h, r) {
+  const src = Float64Array.from(h);
+  for (let i = 0; i < h.length; i++) {
+    let s = 0, n = 0;
+    for (let k = Math.max(0, i - r); k <= Math.min(h.length - 1, i + r); k++) {
+      s += src[k];
+      n++;
+    }
+    h[i] = s / n;
+  }
+}
+
+/** Vertical quad visible from both sides (separate vertices so each side lights correctly). */
+function wallQuad(b, x1, z1, x2, z2, y1, y2, height, u1, u2) {
+  for (const side of [0, 1]) {
+    const p0 = b.vertex(x1, y1, z1, u1, 0);
+    const p1 = b.vertex(x2, y2, z2, u2, 0);
+    const p2 = b.vertex(x2, y2 + height, z2, u2, height / 4);
+    const p3 = b.vertex(x1, y1 + height, z1, u1, height / 4);
+    if (side) {
+      b.tri(p0, p1, p2);
+      b.tri(p0, p2, p3);
+    } else {
+      b.tri(p0, p2, p1);
+      b.tri(p0, p3, p2);
+    }
+  }
+}
+
+const smoothstep = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const chunkOf = (x, z) => Math.floor(x / CHUNK) + ',' + Math.floor(z / CHUNK);
+
+/** Add a triangle, flipping it if needed so that it faces up (+Y). */
+function triUp(b, i0, i1, i2) {
+  const p = b.pos;
+  const ax = p[i0 * 3], az = p[i0 * 3 + 2];
+  const ny = (p[i1 * 3 + 2] - az) * (p[i2 * 3] - ax) - (p[i1 * 3] - ax) * (p[i2 * 3 + 2] - az);
+  if (ny >= 0) b.tri(i0, i1, i2);
+  else b.tri(i0, i2, i1);
+}
+
+// ---------------------------------------------------------------------------------
+
+/**
+ * @param {object} input
+ *   route: [[lat, lon], ...] main road to drive (road mode) or null
+ *   box: {south, west, north, east} (area mode) or null
+ *   osm: {roads, buildings, forests, trees} from data/overpass.js (may be empty)
+ *   dem: object with heightAt(lat, lon)
+ * @param {object} opts
+ *   corridor: metres kept on each side of the route (road mode)
+ *   routeWidth: width of the main road in metres
+ *   terrainCell: terrain grid spacing in metres
+ *   sideRoads, buildings, trees: booleans
+ *   start: [lat, lon] preferred start position (area mode)
+ *   gridSlots: number of pit / grid positions
+ */
+export function buildTrack(input, opts = {}, onProgress = () => {}) {
+  const o = {
+    corridor: 200,
+    routeWidth: 7,
+    terrainCell: 0,
+    sideRoads: true,
+    buildings: true,
+    trees: true,
+    gridSlots: 8,
+    maxTrees: 20000,
+    ...opts,
+  };
+  const { route, box, dem } = input;
+  const osm = { roads: [], buildings: [], forests: [], trees: [], ...(input.osm || {}) };
+  if (!route && !box) throw new Error('Nothing selected: draw a road or an area first.');
+  if (route && route.length < 2) throw new Error('A road needs at least two points.');
+
+  // --- Projection and height functions ---------------------------------------
+  let lat0, lon0;
+  if (route) {
+    const lats = route.map((p) => p[0]);
+    const lons = route.map((p) => p[1]);
+    lat0 = (Math.min(...lats) + Math.max(...lats)) / 2;
+    lon0 = (Math.min(...lons) + Math.max(...lons)) / 2;
+  } else {
+    lat0 = (box.south + box.north) / 2;
+    lon0 = (box.west + box.east) / 2;
+  }
+  const proj = makeProjection(lat0, lon0);
+  const h0 = dem.heightAt(lat0, lon0);
+  const raw = (x, z) => {
+    const [la, lo] = proj.toLatLon(x, z);
+    return dem.heightAt(la, lo) - h0;
+  };
+  // Smoothed ground used for road surfaces: removes DEM noise so roads are drivable.
+  const STENCIL = [[0, 0, 2]];
+  for (let i = 0; i < 6; i++) STENCIL.push([6 * Math.cos((i * Math.PI) / 3), 6 * Math.sin((i * Math.PI) / 3), 1]);
+  for (let i = 0; i < 8; i++) STENCIL.push([14 * Math.cos((i * Math.PI) / 4 + 0.39), 14 * Math.sin((i * Math.PI) / 4 + 0.39), 0.6]);
+  const STW = STENCIL.reduce((s, p) => s + p[2], 0);
+  const smooth = (x, z) => {
+    let h = 0;
+    for (const [dx, dz, w] of STENCIL) h += raw(x + dx, z + dz) * w;
+    return h / STW;
+  };
+
+  // --- Region -----------------------------------------------------------------
+  let mainLine = null;
+  let inRegion;
+  let bounds;
+  if (route) {
+    let pts = dedupe(route.map(([la, lo]) => proj.toXZ(la, lo)));
+    if (pts.length < 2) throw new Error('The road is too short.');
+    pts = resample(pts, 2);
+    pts = smoothLine(pts, 4);
+    mainLine = resample(pts, 2.5);
+    const corridor = Math.max(30, o.corridor);
+    const idx = new SegmentIndex(Math.max(32, corridor / 2));
+    idx.addPolyline(mainLine, null);
+    inRegion = (x, z) => idx.nearestDist(x, z, corridor) <= corridor;
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const [x, z] of mainLine) {
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+      z0 = Math.min(z0, z); z1 = Math.max(z1, z);
+    }
+    bounds = { x0: x0 - corridor, x1: x1 + corridor, z0: z0 - corridor, z1: z1 + corridor };
+  } else {
+    const [xa, za] = proj.toXZ(box.north, box.west);
+    const [xb, zb] = proj.toXZ(box.south, box.east);
+    bounds = { x0: Math.min(xa, xb), x1: Math.max(xa, xb), z0: Math.min(za, zb), z1: Math.max(za, zb) };
+    inRegion = (x, z) => x >= bounds.x0 && x <= bounds.x1 && z >= bounds.z0 && z <= bounds.z1;
+  }
+  const inner = (margin) =>
+    route
+      ? (x, z) => inRegion(x, z) && insideCorridor(x, z, margin)
+      : (x, z) => x >= bounds.x0 + margin && x <= bounds.x1 - margin && z >= bounds.z0 + margin && z <= bounds.z1 - margin;
+  let corridorIdx = null;
+  function insideCorridor(x, z, margin) {
+    if (!corridorIdx) {
+      corridorIdx = new SegmentIndex(Math.max(32, o.corridor / 2));
+      corridorIdx.addPolyline(mainLine, null);
+    }
+    return corridorIdx.nearestDist(x, z, o.corridor) <= Math.max(30, o.corridor) - margin;
+  }
+
+  // --- Roads --------------------------------------------------------------------
+  onProgress('roads');
+  // kind per point: 0 = on the ground, 1 = bridge, 2 = tunnel
+  const roads = [];
+  const mainHalf = o.routeWidth / 2;
+  let mainIdx = null;
+  if (mainLine) {
+    const kinds = matchStructures(mainLine, osm.roads, proj);
+    const h = profile(mainLine, kinds, smooth, true);
+    roads.push({ pts: mainLine, h, kinds, width: o.routeWidth, mat: 'asphalt_lines', surface: 'ROAD', level: 6, main: true });
+    mainIdx = new SegmentIndex(16);
+    mainIdx.addPolyline(mainLine, null);
+  }
+  if (o.sideRoads || !route) {
+    const keep = inner(BLEND + 4);
+    for (const way of osm.roads) {
+      if (isTunnel(way.tags)) continue;
+      const style = roadStyle(way.tags);
+      let pts = dedupe(way.pts.map(([la, lo]) => proj.toXZ(la, lo)));
+      if (pts.length < 2) continue;
+      pts = resample(pts, 3);
+      const k = mainIdx
+        ? (x, z) => keep(x, z) && mainIdx.nearestDist(x, z, mainHalf + 2) > mainHalf - 0.5
+        : keep;
+      const kind = isBridge(way.tags) ? 1 : 0;
+      for (const run of splitBy(pts, k)) {
+        // Drop slivers that run alongside the main road (left over from parallel ways).
+        if (mainIdx) {
+          const near = run.filter(([x, z]) => mainIdx.nearestDist(x, z, mainHalf + style.width / 2 + 6) < mainHalf + style.width / 2 + 5).length;
+          if (near / run.length > 0.5) continue;
+        }
+        const kinds = new Uint8Array(run.length).fill(kind);
+        roads.push({ pts: run, h: profile(run, kinds, smooth, false), kinds, ...style, id: way.id });
+      }
+    }
+  }
+  // Road edges, used to shape the terrain around roads. Main-road segments that sit
+  // well above or below the natural ground also go in `deepIdx`, searched further out,
+  // so cuttings and embankments get gentle slopes.
+  const roadIdx = new SegmentIndex(16);
+  const deepIdx = new SegmentIndex(32);
+  const tunnelIdx = new SegmentIndex(16);
+  let maxHalf = 0;
+  for (const r of roads) {
+    const halfW = r.width / 2 + SHOULDER;
+    maxHalf = Math.max(maxHalf, halfW);
+    for (let i = 1; i < r.pts.length; i++) {
+      const [x1, z1] = r.pts[i - 1], [x2, z2] = r.pts[i];
+      const kind = r.kinds[i - 1] && r.kinds[i] ? r.kinds[i] : 0;
+      const data = { halfW, h1: r.h[i - 1], h2: r.h[i], kind };
+      roadIdx.add(x1, z1, x2, z2, data);
+      if (r.main && (kind || Math.abs(smooth((x1 + x2) / 2, (z1 + z2) / 2) - (r.h[i - 1] + r.h[i]) / 2) > 1.5)) deepIdx.add(x1, z1, x2, z2, data);
+      if (kind === 2) tunnelIdx.add(x1, z1, x2, z2, data);
+    }
+  }
+  const edgeScore = (d, s) => d - s.data.halfW;
+  /** Distance from the edge of the nearest road (negative = on the road). */
+  const edgeDist = (x, z, radius = BLEND) => {
+    const hit = roadIdx.best(x, z, radius + maxHalf, edgeScore);
+    return hit ? hit.score : Infinity;
+  };
+  const MAXW = 60;
+  // Ground stays flat this far past the road edge, so coarse terrain triangles can't poke through.
+  let plateau = 1;
+  /** Ground height: natural terrain, flattened under roads and blended out to the sides. */
+  const groundAt = (x, z) => {
+    const r = raw(x, z);
+    const score = (d, s, t) => {
+      const hr = s.data.h1 + (s.data.h2 - s.data.h1) * t;
+      if (s.data.kind === 2 && r > hr + 0.5) return 2; // tunnel: leave the hill above alone
+      if (s.data.kind === 1 && r < hr - 0.5) return 2; // bridge: leave the valley below alone
+      const e = d - s.data.halfW;
+      const w = Math.min(MAXW, Math.max(BLEND, Math.abs(r - hr) * 1.4 + 3));
+      return smoothstep((e - plateau) / (w - plateau)) + e * 1e-6;
+    };
+    let hit = roadIdx.best(x, z, BLEND + plateau + maxHalf, score);
+    const deep = deepIdx.segs.length ? deepIdx.best(x, z, MAXW + maxHalf, score) : null;
+    if (deep && (!hit || deep.score < hit.score)) hit = deep;
+    let g = r;
+    if (hit && hit.score < 1) {
+      const s = hit.seg.data;
+      const base = s.h1 + (s.h2 - s.h1) * hit.t - ROAD_UNDER;
+      g = base + (r - base) * Math.max(0, Math.min(1, hit.score));
+    }
+    // Never let the ground rise above any road next to it (roads at different heights
+    // can sit close together). Tunnels are exempt: the hill stays above them.
+    const low = roadIdx.best(x, z, plateau + maxHalf, (d, s, t) =>
+      s.data.kind !== 2 && d - s.data.halfW <= plateau ? s.data.h1 + (s.data.h2 - s.data.h1) * t : Infinity,
+    );
+    if (low && low.score !== Infinity) g = Math.min(g, low.score - ROAD_UNDER);
+    return g;
+  };
+  /** True where terrain would cut through a tunnel tube (near the portals). */
+  const inTunnel = (x, z) => {
+    if (!tunnelIdx.segs.length) return false;
+    const hit = tunnelIdx.best(x, z, maxHalf + 4);
+    if (!hit) return false;
+    const hr = hit.seg.data.h1 + (hit.seg.data.h2 - hit.seg.data.h1) * hit.t;
+    const r = raw(x, z);
+    return r > hr - 0.5 && r < hr + TUNNEL_H + 2;
+  };
+
+  const meshes = new MeshSet();
+
+  // --- Terrain ------------------------------------------------------------------
+  onProgress('terrain');
+  const area = mainLine
+    ? cumulative(mainLine).at(-1) * 2 * Math.max(30, o.corridor)
+    : (bounds.x1 - bounds.x0) * (bounds.z1 - bounds.z0);
+  const cell = o.terrainCell > 0 ? o.terrainCell : Math.min(12, Math.max(3, Math.sqrt(area / 400000)));
+  plateau = Math.max(1, cell * 0.75);
+  const perChunk = Math.max(1, Math.round(CHUNK / cell));
+  const cx0 = Math.floor(bounds.x0 / CHUNK), cx1 = Math.floor(bounds.x1 / CHUNK);
+  const cz0 = Math.floor(bounds.z0 / CHUNK), cz1 = Math.floor(bounds.z1 / CHUNK);
+  let terrainTris = 0;
+  for (let cz = cz0; cz <= cz1; cz++) {
+    for (let cx = cx0; cx <= cx1; cx++) {
+      const ox = cx * CHUNK, oz = cz * CHUNK;
+      const step = CHUNK / perChunk;
+      const n = perChunk + 1;
+      const quads = [];
+      for (let j = 0; j < perChunk; j++) {
+        for (let i = 0; i < perChunk; i++) {
+          const mx = ox + (i + 0.5) * step, mz = oz + (j + 0.5) * step;
+          if (inRegion(mx, mz) && !inTunnel(mx, mz)) quads.push(j * perChunk + i);
+        }
+      }
+      if (!quads.length) continue;
+      const vid = new Int32Array(n * n).fill(-1);
+      const b = meshes.reserve('grass', 'GRASS', cx + ',' + cz, n * n);
+      const v = (i, j) => {
+        const k = j * n + i;
+        if (vid[k] < 0) {
+          const x = ox + i * step, z = oz + j * step;
+          vid[k] = b.vertex(x, groundAt(x, z), z, x / 12, -z / 12);
+        }
+        return vid[k];
+      };
+      for (const q of quads) {
+        const i = q % perChunk, j = (q / perChunk) | 0;
+        const a = v(i, j), bb = v(i + 1, j), c = v(i, j + 1), d = v(i + 1, j + 1);
+        if ((i + j) & 1) {
+          triUp(b, a, bb, d);
+          triUp(b, a, d, c);
+        } else {
+          triUp(b, a, bb, c);
+          triUp(b, bb, d, c);
+        }
+        terrainTris += 2;
+      }
+    }
+  }
+
+  // --- Road ribbons, tunnel tubes and bridge railings ------------------------------
+  onProgress('ribbons');
+  let roadLength = 0;
+  roads.forEach((r, ri) => {
+    const pts = r.pts;
+    const d = cumulative(pts);
+    roadLength += d[d.length - 1];
+    const half = r.width / 2;
+    const lift = 0.03 + r.level * 0.008 + (ri % 5) * 0.0015;
+    const repeat = r.mat === 'asphalt_lines' ? 12 : 8;
+    const us = [0, 0.07, 0.93, 1];
+    const offs = [half + SHOULDER, half, -half, -(half + SHOULDER)];
+    let builder = null;
+    let prev = null; // indices of the previous cross-section in the current builder
+    let prevSection = null;
+    const sides = []; // per point: [left x, z, right x, z, y]
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[Math.max(0, i - 1)], c = pts[Math.min(pts.length - 1, i + 1)];
+      let tx = c[0] - a[0], tz = c[1] - a[1];
+      const tl = Math.hypot(tx, tz) || 1;
+      tx /= tl; tz /= tl;
+      const nx = -tz, nz = tx;
+      const [px, pz] = pts[i];
+      const y = r.h[i];
+      const section = offs.map((off, k) => {
+        const x = px + nx * off, z = pz + nz * off;
+        const edge = k === 0 || k === 3;
+        return [x, edge ? y - 0.06 : y + lift, z, us[k], d[i] / repeat];
+      });
+      const o2 = half + SHOULDER + 0.15;
+      sides.push([px + nx * o2, pz + nz * o2, px - nx * o2, pz - nz * o2, y]);
+      const nb = meshes.reserve(r.mat, r.surface, chunkOf(px, pz), 8);
+      if (nb !== builder) {
+        // New chunk (or the old mesh is full): repeat the last cross-section here.
+        builder = nb;
+        prev = prevSection ? prevSection.map((s) => builder.vertex(...s)) : null;
+      }
+      const cur = section.map((s) => builder.vertex(...s));
+      if (prev) {
+        for (let k = 0; k < 3; k++) {
+          triUp(builder, prev[k], cur[k], cur[k + 1]);
+          triUp(builder, prev[k], cur[k + 1], prev[k + 1]);
+        }
+      }
+      prev = cur;
+      prevSection = section;
+    }
+    // Structures along runs of tunnel / bridge points.
+    for (let i = 1; i < pts.length; i++) {
+      const kind = r.kinds[i - 1] && r.kinds[i] ? r.kinds[i] : 0;
+      if (!kind) continue;
+      const [l1x, l1z, r1x, r1z, y1] = sides[i - 1];
+      const [l2x, l2z, r2x, r2z, y2] = sides[i];
+      const ck = chunkOf(pts[i][0], pts[i][1]);
+      const v1 = d[i - 1] / 4, v2 = d[i] / 4;
+      if (kind === 2) {
+        const wb = meshes.reserve('concrete', 'WALL', ck, 16);
+        wallQuad(wb, l1x, l1z, l2x, l2z, y1 - 0.3, y2 - 0.3, TUNNEL_H, v1, v2);
+        wallQuad(wb, r1x, r1z, r2x, r2z, y1 - 0.3, y2 - 0.3, TUNNEL_H, v1, v2);
+        const cb = meshes.reserve('concrete', null, ck, 8);
+        const top1 = y1 + TUNNEL_H - 0.3, top2 = y2 + TUNNEL_H - 0.3;
+        for (const up of [false, true]) {
+          const q = [cb.vertex(l1x, top1, l1z, 0, v1), cb.vertex(l2x, top2, l2z, 0, v2), cb.vertex(r2x, top2, r2z, 2, v2), cb.vertex(r1x, top1, r1z, 2, v1)];
+          triUp(cb, q[0], q[1], q[2]);
+          triUp(cb, q[0], q[2], q[3]);
+          if (!up) {
+            // flip the two triangles just added so this copy faces down, into the tunnel
+            const ix = cb.idx, L = ix.length;
+            [ix[L - 5], ix[L - 4]] = [ix[L - 4], ix[L - 5]];
+            [ix[L - 2], ix[L - 1]] = [ix[L - 1], ix[L - 2]];
+          }
+        }
+      } else {
+        const wb = meshes.reserve('rail', 'WALL', ck, 16);
+        wallQuad(wb, l1x, l1z, l2x, l2z, y1 - 0.4, y2 - 0.4, 1.3, v1, v2);
+        wallQuad(wb, r1x, r1z, r2x, r2z, y1 - 0.4, y2 - 0.4, 1.3, v1, v2);
+      }
+    }
+  });
+
+  // --- Buildings -------------------------------------------------------------------
+  let buildingCount = 0;
+  if (o.buildings) {
+    onProgress('buildings');
+    const keep = inner(4);
+    for (const bld of osm.buildings) {
+      let poly = dedupe(bld.pts.map(([la, lo]) => proj.toXZ(la, lo)), 0.2);
+      if (poly.length > 2 && Math.hypot(poly[0][0] - poly.at(-1)[0], poly[0][1] - poly.at(-1)[1]) < 0.3) poly.pop();
+      if (poly.length < 3) continue;
+      const a = polygonArea(poly);
+      if (Math.abs(a) < 8) continue;
+      if (!poly.every(([x, z]) => keep(x, z))) continue;
+      if (poly.some(([x, z]) => edgeDist(x, z, 2) < 0.5)) continue;
+      if (a > 0) poly = poly.slice().reverse(); // walls below assume clockwise (in X-Z)
+      buildingCount++;
+      const seed = hash(bld.id || buildingCount);
+      const height = buildingHeight(bld.tags || {}, seed);
+      const grounds = poly.map(([x, z]) => groundAt(x, z));
+      const base = Math.min(...grounds) - 0.4;
+      const top = Math.max(...grounds) + height;
+      const isHouse = /^(house|detached|semidetached_house|bungalow|farm|residential|terrace|cabin|hut)$/.test(bld.tags?.building || '');
+      const wallMat = ['wall_a', 'wall_b', 'wall_c'][Math.floor(seed * 3)];
+      const roofMat = isHouse && seed > 0.35 ? 'roof_tiles' : 'roof_flat';
+      const ck = chunkOf(poly[0][0], poly[0][1]);
+      const wb = meshes.reserve(wallMat, 'WALL', ck, poly.length * 4);
+      let run = 0;
+      for (let i = 0; i < poly.length; i++) {
+        const [x1, z1] = poly[i];
+        const [x2, z2] = poly[(i + 1) % poly.length];
+        const len = Math.hypot(x2 - x1, z2 - z1);
+        const u1 = run / 4, u2 = (run + len) / 4;
+        run += len;
+        const v0 = 0, v1 = (top - base) / 3.2;
+        const p0 = wb.vertex(x1, base, z1, u1, v0);
+        const p1 = wb.vertex(x2, base, z2, u2, v0);
+        const p2 = wb.vertex(x2, top, z2, u2, v1);
+        const p3 = wb.vertex(x1, top, z1, u1, v1);
+        wb.tri(p0, p1, p2);
+        wb.tri(p0, p2, p3);
+      }
+      const rb = meshes.reserve(roofMat, null, ck, poly.length);
+      const contour = poly.map(([x, z]) => new Vector2(x, z));
+      const faces = ShapeUtils.triangulateShape(contour, []);
+      const first = rb.vertexCount;
+      for (const [x, z] of poly) rb.vertex(x, top, z, x / 4, -z / 4);
+      for (const [i0, i1, i2] of faces) triUp(rb, first + i0, first + i1, first + i2);
+    }
+  }
+
+  // --- Trees ------------------------------------------------------------------------
+  let treeCount = 0;
+  if (o.trees) {
+    onProgress('trees');
+    const keep = inner(3);
+    const spots = [];
+    for (const [la, lo] of osm.trees) spots.push(proj.toXZ(la, lo));
+    const rand = rng(1234567);
+    for (const f of osm.forests) {
+      const poly = f.pts.map(([la, lo]) => proj.toXZ(la, lo));
+      if (poly.length < 3) continue;
+      const area = Math.abs(polygonArea(poly));
+      let want = Math.min(4000, Math.floor(area / 90));
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const [x, z] of poly) {
+        x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+        z0 = Math.min(z0, z); z1 = Math.max(z1, z);
+      }
+      // Only scatter inside the part of the forest that is in the selection.
+      x0 = Math.max(x0, bounds.x0); x1 = Math.min(x1, bounds.x1);
+      z0 = Math.max(z0, bounds.z0); z1 = Math.min(z1, bounds.z1);
+      if (x0 >= x1 || z0 >= z1) continue;
+      want = Math.min(want, Math.floor(((x1 - x0) * (z1 - z0)) / 90));
+      for (let tries = 0; want > 0 && tries < want * 4; tries++) {
+        const x = x0 + rand() * (x1 - x0), z = z0 + rand() * (z1 - z0);
+        if (pointInPolygon(x, z, poly)) {
+          spots.push([x, z]);
+          want--;
+        }
+      }
+    }
+    const UP = [0, 1, 0];
+    for (const [x, z] of spots) {
+      if (treeCount >= o.maxTrees) break;
+      if (!keep(x, z) || edgeDist(x, z, 4) < 2.5) continue;
+      treeCount++;
+      const r = hash(Math.floor(x * 7) * 31 + Math.floor(z * 7));
+      const h = 7 + r * 7;
+      const w = h * 0.55;
+      const y = groundAt(x, z) - 0.2;
+      const b = meshes.reserve('tree', null, chunkOf(x, z), 16);
+      const ang = r * Math.PI;
+      for (let q = 0; q < 2; q++) {
+        const a = ang + (q * Math.PI) / 2;
+        const dx = (Math.cos(a) * w) / 2, dz = (Math.sin(a) * w) / 2;
+        const v0 = b.vertex(x - dx, y, z - dz, 0, 0, UP);
+        const v1 = b.vertex(x + dx, y, z + dz, 1, 0, UP);
+        const v2 = b.vertex(x + dx, y + h, z + dz, 1, 1, UP);
+        const v3 = b.vertex(x - dx, y + h, z - dz, 0, 1, UP);
+        b.tri(v0, v1, v2); b.tri(v0, v2, v3); // front
+        b.tri(v0, v2, v1); b.tri(v0, v3, v2); // back
+      }
+    }
+  }
+
+  // --- Start / pit positions ----------------------------------------------------
+  onProgress('spawns');
+  const spawns = placeSpawns({ mainLine, roads, proj, start: o.start, slots: o.gridSlots });
+
+  // --- Outline for the map image -------------------------------------------------
+  const outline = mainLine
+    ? [mainLine]
+    : roads.filter((r) => r.level >= 1).map((r) => r.pts);
+
+  const list = meshes.finish();
+  return {
+    meshes: list,
+    spawns,
+    outline,
+    allRoads: roads.map((r) => ({ pts: r.pts, h: Array.from(r.h), kinds: Array.from(r.kinds), width: r.width, main: !!r.main })),
+    bounds,
+    center: [lat0, lon0],
+    stats: {
+      roads: roads.length,
+      roadKm: roadLength / 1000,
+      mainKm: mainLine ? cumulative(mainLine).at(-1) / 1000 : 0,
+      buildings: buildingCount,
+      tunnels: mainLine ? countRuns(roads[0].kinds, 2) : 0,
+      bridges: roads.reduce((n, r) => n + (r.main ? countRuns(r.kinds, 1) : 0), 0),
+      trees: treeCount,
+      terrainCell: cell,
+      triangles: list.reduce((s, m) => s + m.indices.length / 3, 0),
+      vertices: list.reduce((s, m) => s + m.positions.length / 3, 0),
+      terrainTris,
+    },
+  };
+}
+
+function countRuns(kinds, kind) {
+  let n = 0;
+  for (let i = 0; i < kinds.length; i++) if (kinds[i] === kind && kinds[i - 1] !== kind) n++;
+  return n;
+}
+
+function buildingHeight(tags, seed) {
+  const h = parseFloat(tags.height);
+  if (h > 1 && h < 400) return h;
+  const levels = parseFloat(tags['building:levels']);
+  if (levels > 0 && levels < 120) return levels * 3.2 + 1;
+  const type = tags.building || 'yes';
+  if (/^(garage|garages|shed|carport|hut|kiosk|roof)$/.test(type)) return 3 + seed;
+  if (/^(house|detached|semidetached_house|bungalow|cabin|terrace|farm)$/.test(type)) return 5.5 + seed * 2.5;
+  if (/^(apartments|hotel|office)$/.test(type)) return 12 + seed * 9;
+  if (/^(church|cathedral)$/.test(type)) return 14 + seed * 6;
+  if (/^(industrial|warehouse|commercial|retail|supermarket|barn)$/.test(type)) return 7 + seed * 4;
+  return 6 + seed * 4;
+}
+
+/** Row-major 4x4 matrix (DirectX convention, translation in the last row). */
+export function spawnMatrix(x, y, z, fx, fz) {
+  const l = Math.hypot(fx, fz) || 1;
+  fx /= l; fz /= l;
+  // Rows: local X, local Y (up), local Z (forward, the direction the car faces), position.
+  return [fz, 0, -fx, 0, 0, 1, 0, 0, fx, 0, fz, 0, x, y, z, 1];
+}
+
+function placeSpawns({ mainLine, roads, proj, start, slots }) {
+  // Pick the polyline to put the grid on.
+  let line, s0, width, heights;
+  if (mainLine) {
+    line = mainLine;
+    width = roads[0].width;
+    heights = roads[0].h;
+  } else {
+    const candidates = roads.filter((r) => r.mat !== 'dirt').length ? roads.filter((r) => r.mat !== 'dirt') : roads;
+    if (!candidates.length) return null;
+    const target = start ? proj.toXZ(start[0], start[1]) : [0, 0];
+    let best = null;
+    for (const r of candidates) {
+      const d = cumulative(r.pts);
+      for (let i = 0; i < r.pts.length; i++) {
+        const dist = Math.hypot(r.pts[i][0] - target[0], r.pts[i][1] - target[1]) - d.at(-1) * 0.002 * (start ? 0 : 1);
+        if (!best || dist < best.dist) best = { dist, r, s: d[i] };
+      }
+    }
+    line = best.r.pts;
+    width = best.r.width;
+    heights = best.r.h;
+    s0 = best.s;
+  }
+  const d = cumulative(line);
+  const total = d.at(-1);
+  const spacing = 8;
+  const count = Math.max(1, Math.min(slots, Math.floor(total / spacing) - 1));
+  if (s0 === undefined) {
+    s0 = Math.min(total - 5, 12 + spacing * count);
+    // Don't start inside a tunnel or on a bridge: move to the first clear stretch long enough for the grid.
+    const kinds = roads[0].kinds;
+    const need = spacing * count + 16;
+    let runStart = 0;
+    for (let i = 0; i < kinds.length; i++) {
+      if (kinds[i]) {
+        runStart = i + 1;
+        continue;
+      }
+      if (d[i] - (runStart < d.length ? d[runStart] : 0) >= need) {
+        s0 = Math.min(total - 5, d[runStart] + need - 4);
+        break;
+      }
+    }
+  }
+  else s0 = Math.min(Math.max(s0, spacing * count * 0.5), total - 5);
+  const at = (s) => {
+    s = Math.min(Math.max(s, 0), total);
+    let i = 1;
+    while (i < d.length - 1 && d[i] < s) i++;
+    const t = (s - d[i - 1]) / (d[i] - d[i - 1] || 1);
+    const x = line[i - 1][0] + (line[i][0] - line[i - 1][0]) * t;
+    const z = line[i - 1][1] + (line[i][1] - line[i - 1][1]) * t;
+    const y = heights[i - 1] + (heights[i] - heights[i - 1]) * t;
+    return { x, y, z, fx: line[i][0] - line[i - 1][0], fz: line[i][1] - line[i - 1][1] };
+  };
+  const lane = Math.min(width / 4, 1.8);
+  const grid = [];
+  for (let k = 0; k < count; k++) {
+    let s = s0 - 4 - k * spacing;
+    if (s < 1) s = s0 + 4 + (k - Math.floor((s0 - 5) / spacing)) * spacing;
+    const p = at(s);
+    const l = Math.hypot(p.fx, p.fz) || 1;
+    const side = k % 2 === 0 ? 1 : -1;
+    // local X points to the driver's left: (fz, -fx)
+    const x = p.x + (p.fz / l) * lane * side;
+    const z = p.z + (-p.fx / l) * lane * side;
+    grid.push(spawnMatrix(x, p.y + 0.35, z, p.fx, p.fz));
+  }
+  const line0 = at(s0);
+  const l0 = Math.hypot(line0.fx, line0.fz) || 1;
+  const lx = line0.fz / l0, lz = -line0.fx / l0;
+  const gate = width / 2 + 1.5;
+  const gL = [line0.x + lx * gate, line0.z + lz * gate];
+  const gR = [line0.x - lx * gate, line0.z - lz * gate];
+  const hot = at(Math.max(0, s0 - 80));
+  const endP = at(total - 3);
+  return {
+    grid,
+    hotlap: spawnMatrix(hot.x, hot.y + 0.35, hot.z, hot.fx, hot.fz),
+    timeL: spawnMatrix(gL[0], line0.y + 1, gL[1], line0.fx, line0.fz),
+    timeR: spawnMatrix(gR[0], line0.y + 1, gR[1], line0.fx, line0.fz),
+    finish: endP,
+    startS: s0,
+    length: total,
+    width,
+  };
+}

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RealDrive</title>
+    <meta name="description" content="Free, open-source generator of real-world roads for Assetto Corsa from OpenStreetMap." />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff6b2c'/%3E%3Cpath d='M9 26 L14 6 M23 26 L18 6' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M16 10v3M16 17v3M16 24v2' stroke='white' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="panel">
+        <header class="brand">
+          <div class="logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32"><rect width="32" height="32" rx="7" /><path d="M9 26 L14 6 M23 26 L18 6" /><path class="dash" d="M16 10v3M16 17v3M16 24v2" /></svg>
+          </div>
+          <div>
+            <h1>RealDrive</h1>
+            <p data-i18n="tagline"></p>
+          </div>
+          <div class="lang">
+            <button type="button" data-lang="es">ES</button>
+            <button type="button" data-lang="en">EN</button>
+          </div>
+        </header>
+
+        <section class="step" id="step-draw">
+          <h2><span class="num">1</span><span data-i18n="step1"></span></h2>
+          <form id="search" class="search" autocomplete="off">
+            <input id="search-input" type="search" data-i18n-placeholder="search" />
+            <ul id="search-results" hidden></ul>
+          </form>
+          <div class="segmented" role="tablist">
+            <button type="button" role="tab" data-mode="road" aria-selected="true" data-i18n="modeRoad"></button>
+            <button type="button" role="tab" data-mode="area" aria-selected="false" data-i18n="modeArea"></button>
+          </div>
+          <p class="hint" id="mode-hint"></p>
+          <div class="row tools">
+            <button type="button" class="ghost" id="btn-undo" data-i18n="undo"></button>
+            <button type="button" class="ghost" id="btn-reverse" data-i18n="reverse"></button>
+            <button type="button" class="ghost" id="btn-clear" data-i18n="clear"></button>
+            <button type="button" class="ghost" id="btn-view" data-i18n="useView" hidden></button>
+          </div>
+          <label class="check" id="snap-row"><input type="checkbox" id="opt-snap" checked /> <span data-i18n="snap"></span></label>
+          <p class="status" id="sel-status"></p>
+          <p class="hint small" data-i18n="dropHint"></p>
+        </section>
+
+        <section class="step" id="step-name">
+          <h2><span class="num">2</span><span data-i18n="step2"></span></h2>
+          <label class="field">
+            <span data-i18n="name"></span>
+            <input id="opt-name" type="text" maxlength="60" data-i18n-placeholder="namePlaceholder" />
+          </label>
+        </section>
+
+        <section class="step" id="step-options">
+          <h2><span class="num">3</span><span data-i18n="step3"></span></h2>
+          <label class="field range" id="corridor-row">
+            <span><span data-i18n="corridor"></span> <output id="out-corridor"></output></span>
+            <input id="opt-corridor" type="range" min="50" max="600" step="25" value="200" />
+          </label>
+          <label class="field range" id="width-row">
+            <span><span data-i18n="roadWidth"></span> <output id="out-width"></output></span>
+            <input id="opt-width" type="range" min="4" max="14" step="0.5" value="7" />
+          </label>
+          <div class="toggles">
+            <label class="check"><input type="checkbox" id="opt-elevation" checked /> <span data-i18n="elevation"></span></label>
+            <label class="check" id="side-row"><input type="checkbox" id="opt-side" checked /> <span data-i18n="sideRoads"></span></label>
+            <label class="check"><input type="checkbox" id="opt-buildings" checked /> <span data-i18n="buildings"></span></label>
+            <label class="check"><input type="checkbox" id="opt-trees" checked /> <span data-i18n="trees"></span></label>
+          </div>
+        </section>
+
+        <section class="step" id="step-build">
+          <h2><span class="num">4</span><span data-i18n="step4"></span></h2>
+          <button type="button" class="primary" id="btn-build" data-i18n="build"></button>
+          <ol id="log" aria-live="polite"></ol>
+          <div id="result" hidden>
+            <button type="button" class="primary" id="btn-download" data-i18n="download"></button>
+            <button type="button" class="secondary" id="btn-install" data-i18n="installFolder" hidden></button>
+            <div class="row">
+              <button type="button" class="ghost" id="btn-tour" data-i18n="tour"></button>
+              <button type="button" class="ghost" id="btn-save" data-i18n="saveProject"></button>
+            </div>
+            <div class="install">
+              <h3 data-i18n="howInstall"></h3>
+              <ol>
+                <li data-i18n-html="install1"></li>
+                <li data-i18n-html="install2"></li>
+                <li data-i18n="install3"></li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <footer>
+          <p data-i18n="credits"></p>
+          <p><a href="https://github.com/eric-2812/Realdrive" target="_blank" rel="noopener" data-i18n="source"></a> · MIT · <span data-i18n="noAffil"></span></p>
+        </footer>
+      </aside>
+
+      <main id="stage">
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" data-tab="map" aria-selected="true" data-i18n="tabMap"></button>
+          <button type="button" role="tab" data-tab="3d" aria-selected="false" data-i18n="tab3d" disabled></button>
+        </div>
+        <div id="map"></div>
+        <div id="viewer" hidden></div>
+      </main>
+    </div>
+    <div id="drop" hidden><div data-i18n="dropHere"></div></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

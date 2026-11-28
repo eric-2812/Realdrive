@@ -1,0 +1,99 @@
+# RealDrive
+
+**Carreteras reales para Assetto Corsa. Gratis y open source.**
+
+Dibuja una carretera o una zona en el mapa, y RealDrive genera un circuito de Assetto Corsa con el relieve real, las calles, los cruces, los edificios y los árboles de OpenStreetMap. Descargas un `.zip`, lo arrastras a Content Manager y a conducir.
+
+Todo se genera en tu navegador: no hay servidor, ni cuenta, ni pagos, ni colas de espera.
+
+*English below.*
+
+---
+
+## Cómo se usa
+
+1. **Dibuja**
+   - **Carretera**: haz clic donde empieza y donde acaba. Los puntos se ajustan a la carretera real (OSRM). Añade puntos intermedios para elegir el camino, arrástralos para moverlos y haz clic derecho para quitarlos.
+   - **Zona**: haz clic en dos esquinas (o "Usar vista del mapa"). Se genera toda la red de calles de dentro. Arrastra la bandera a donde quieras salir.
+   - También puedes **arrastrar un archivo** al mapa: `.gpx`, `.kml`, `.geojson` o un proyecto `.realdrive.json` guardado antes.
+2. **Ponle nombre.**
+3. **Elige qué incluir**: relieve real, calles cercanas, edificios, árboles. En modo Carretera eliges también el ancho de la carretera y cuánto terreno se genera a cada lado.
+4. **Genera**: verás el resultado en 3D (puedes "recorrer la carretera") y descargas el `.zip`.
+
+### Instalarlo en Assetto Corsa
+
+- **Con Content Manager**: arrastra el `.zip` a la ventana de Content Manager y pulsa *Install*.
+- **Sin Content Manager**: descomprime el `.zip` dentro de la carpeta de Assetto Corsa (la que tiene `AssettoCorsa.exe`). El circuito queda en `content/tracks/rd_<nombre>`.
+- **En Chrome/Edge** también puedes pulsar *Instalar directamente en Assetto Corsa* y elegir la carpeta del juego.
+
+Después búscalo en modo Práctica.
+
+## Qué genera
+
+| | |
+|---|---|
+| Terreno | Malla con el relieve real (Terrain Tiles de AWS: SRTM, NED y otros), aplanada bajo las carreteras y con taludes suaves a los lados. Superficie física `GRASS`. |
+| Carreteras | Asfalto con líneas o sin ellas según el tipo de vía, caminos de tierra (`DIRT`), anchos según `width`/`lanes` de OSM. |
+| Túneles y puentes | Detectados con las etiquetas `tunnel`/`bridge` de OSM: el túnel va recto bajo la montaña, con paredes y techo; los puentes llevan barandillas. |
+| Edificios | Huellas reales de OSM, altura por `height`/`building:levels` o por tipo. Paredes con colisión. |
+| Árboles | Árboles sueltos de OSM y bosques (`landuse=forest`, `natural=wood`). |
+| Salida | Parrilla y boxes (`AC_START_n`, `AC_PIT_n`), vuelta rápida y línea de tiempo. |
+| Extras | `ui_track.json`, imagen de vista previa, contorno, minimapa (`map.png` + `map.ini`) y `surfaces.ini`. |
+
+El modelo se escribe directamente en formato **KN5** (versión 5) con texturas DDS con mipmaps, sin necesidad de ksEditor ni Blender.
+
+## Estado
+
+Proyecto joven. El formato KN5 que se genera está verificado (se vuelve a leer en los tests), pero conviene reportar cualquier circuito que no cargue bien en el juego. Cosas que aún no hace:
+
+- Línea de IA (`fast_lane.ai`): de momento no hay rivales de IA, solo Práctica / conducción libre.
+- Exportar a BeamNG.
+- Texturas de satélite o materiales por uso del suelo.
+
+## Desarrollo
+
+```bash
+npm install
+npm run dev      # servidor local en http://localhost:5173
+npm test         # tests del generador y del escritor KN5
+npm run build    # web estática en dist/
+```
+
+La web es estática: `dist/` se puede publicar en cualquier sitio (hay un workflow para GitHub Pages en `.github/workflows/pages.yml`; actívalo en *Settings → Pages → Source: GitHub Actions*).
+
+Estructura:
+
+- `src/core/` — generador puro (sin DOM): geometría (`builder.js`), escritor/lector KN5 (`kn5.js`), DDS (`dds.js`), empaquetado del circuito (`acpack.js`).
+- `src/data/` — OpenStreetMap (Overpass), relieve, rutas (OSRM), búsqueda (Nominatim) e importación de archivos.
+- `src/ui/` — mapa (Leaflet), vista 3D (three.js), texturas procedurales, idiomas.
+- `src/worker.js` — la geometría se genera en un Web Worker.
+
+## Datos y licencias
+
+- Código: MIT.
+- Mapas: © colaboradores de [OpenStreetMap](https://www.openstreetmap.org/copyright), ODbL. Los circuitos generados contienen datos de OSM, así que si los compartes mantén la atribución (ya va en el `README_REALDRIVE.txt` del zip y en la descripción del circuito).
+- Relieve: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) en AWS Open Data.
+- Rutas: [OSRM](https://project-osrm.org/) (servidor de demostración). Búsqueda: [Nominatim](https://nominatim.org/).
+- Las texturas se dibujan por código; no hay imágenes de terceros.
+
+No afiliado a Kunos Simulazioni ni a DrivEarth.
+
+---
+
+## English
+
+**Real roads for Assetto Corsa. Free and open source.**
+
+Draw a road or an area on the map; RealDrive builds an Assetto Corsa track with the real terrain, streets, junctions, buildings and trees from OpenStreetMap, entirely in your browser. Download the `.zip` and drag it onto Content Manager (or extract it into your Assetto Corsa folder).
+
+- **Road mode**: click start and end; points snap to real roads. Choose the road width and how much land to build on each side.
+- **Area mode**: click two corners; every street inside is built. Drag the flag to pick the start.
+- **Drag and drop** a `.gpx`, `.kml`, `.geojson` or a saved `.realdrive.json` project onto the map.
+- Writes KN5 v5 directly (DDS textures with mipmaps), with physics surfaces, start grid, pits, timing line, minimap and Content Manager previews.
+- Tunnels and bridges come from OSM tags; tunnels get walls and a roof, bridges get railings.
+
+Run it locally with `npm install && npm run dev`. Tests: `npm test`.
+
+Not yet: AI line (`fast_lane.ai`), BeamNG export, satellite textures.
+
+Map data © OpenStreetMap contributors (ODbL). Not affiliated with Kunos Simulazioni or DrivEarth.

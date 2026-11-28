@@ -1,0 +1,232 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildTrack, resample, roadStyle } from '../src/core/builder.js';
+import { readKn5, writeKn5 } from '../src/core/kn5.js';
+import { MATERIALS, packageTrack, slugify } from '../src/core/acpack.js';
+import { Dem, decodeTerrarium, tilesForBox } from '../src/core/dem.js';
+import { makeProjection } from '../src/core/geo.js';
+
+// Rolling hills around a point in the Pyrenees.
+const LAT = 42.5, LON = 1.5;
+const hills = {
+  heightAt(lat, lon) {
+    const y = (lat - LAT) * 111000, x = (lon - LON) * 82000;
+    return 800 + 30 * Math.sin(x / 300) + 20 * Math.cos(y / 250);
+  },
+};
+const proj = makeProjection(LAT, LON);
+const ll = (x, z) => proj.toLatLon(x, z);
+
+const osm = {
+  roads: [
+    { id: 1, tags: { highway: 'residential' }, pts: [ll(-300, 50), ll(300, 50)] },
+    { id: 2, tags: { highway: 'track', surface: 'gravel' }, pts: [ll(0, -300), ll(0, 300)] },
+  ],
+  buildings: [{ id: 10, tags: { building: 'house' }, pts: [ll(50, 80), ll(62, 80), ll(62, 92), ll(50, 92), ll(50, 80)] }],
+  forests: [{ id: 20, tags: { landuse: 'forest' }, pts: [ll(-200, -200), ll(-100, -200), ll(-100, -100), ll(-200, -100)] }],
+  trees: [ll(120, 120)],
+};
+const fakeTextures = Object.fromEntries(Object.values(MATERIALS).map((m) => [m.texture, new Uint8Array([137, 80, 78, 71, 1, 2, 3])]));
+
+function collectNodes(node, out = []) {
+  out.push(node);
+  for (const c of node.children || []) collectNodes(c, out);
+  return out;
+}
+
+test('roadStyle reads OSM tags', () => {
+  assert.equal(roadStyle({ highway: 'primary' }).mat, 'asphalt_lines');
+  assert.equal(roadStyle({ highway: 'track' }).surface, 'DIRT');
+  assert.equal(roadStyle({ highway: 'residential', surface: 'gravel' }).mat, 'dirt');
+  assert.equal(roadStyle({ highway: 'primary', width: '10' }).width, 10);
+  assert.equal(roadStyle({ highway: 'primary', lanes: '4' }).width, 13.2);
+});
+
+test('resample keeps end points and spacing', () => {
+  const r = resample([[0, 0], [10, 0], [10, 10]], 2);
+  assert.deepEqual(r[0], [0, 0]);
+  assert.deepEqual(r.at(-1), [10, 10]);
+  assert.equal(r.length, 11);
+});
+
+test('slugify makes safe folder names', () => {
+  assert.equal(slugify('Coll de la Botella! (Andorra)'), 'rd_coll_de_la_botella_andorra');
+  assert.equal(slugify('Ñandú Montaña'), 'rd_nandu_montana');
+});
+
+test('terrarium decoding', () => {
+  const rgba = new Uint8Array(256 * 256 * 4);
+  rgba[0] = 128; rgba[1] = 10; rgba[2] = 128; // 128*256 + 10 + 0.5 - 32768 = 10.5
+  assert.equal(decodeTerrarium(rgba)[0], 10.5);
+  const dem = new Dem(12);
+  const [t] = tilesForBox({ south: 42.49, west: 1.49, north: 42.5, east: 1.5 }, 12);
+  const h = new Float32Array(256 * 256).fill(123);
+  dem.addTile(12, t.x, t.y, h);
+  assert.equal(dem.heightAt(42.495, 1.495), 123);
+});
+
+test('road mode builds a drivable corridor with spawns', () => {
+  const route = [ll(-400, 0), ll(0, 10), ll(400, -20)];
+  const t = buildTrack({ route, dem: hills, osm }, { corridor: 120, terrainCell: 6 });
+  assert.ok(t.stats.mainKm > 0.75 && t.stats.mainKm < 0.85, 'route length ' + t.stats.mainKm);
+  const surfaces = new Set(t.meshes.map((m) => m.surface));
+  for (const s of ['ROAD', 'GRASS', 'DIRT']) assert.ok(surfaces.has(s), 'has ' + s);
+  assert.equal(t.spawns.grid.length, 8);
+  for (const m of t.meshes) {
+    assert.ok(m.positions.length / 3 <= 65536);
+    for (const i of m.indices) assert.ok(i < m.positions.length / 3);
+  }
+  // Every road and terrain triangle faces up.
+  for (const m of t.meshes.filter((m) => m.surface === 'ROAD' || m.surface === 'GRASS' || m.surface === 'DIRT')) {
+    for (let i = 0; i < m.normals.length; i += 3) assert.ok(m.normals[i + 1] > 0.2, 'normal up in ' + m.material);
+  }
+  // The road surface is above the terrain right beneath it.
+  const road = t.meshes.find((m) => m.surface === 'ROAD');
+  const grass = t.meshes.filter((m) => m.surface === 'GRASS');
+  const yAt = (meshes, x, z) => {
+    for (const m of meshes) {
+      const p = m.positions;
+      for (let i = 0; i < m.indices.length; i += 3) {
+        const [a, b, c] = [m.indices[i] * 3, m.indices[i + 1] * 3, m.indices[i + 2] * 3];
+        const d = (p[b + 2] - p[c + 2]) * (p[a] - p[c]) + (p[c] - p[b]) * (p[a + 2] - p[c + 2]);
+        const l1 = ((p[b + 2] - p[c + 2]) * (x - p[c]) + (p[c] - p[b]) * (z - p[c + 2])) / d;
+        const l2 = ((p[c + 2] - p[a + 2]) * (x - p[c]) + (p[a] - p[c]) * (z - p[c + 2])) / d;
+        const l3 = 1 - l1 - l2;
+        if (l1 >= 0 && l2 >= 0 && l3 >= 0) return l1 * p[a + 1] + l2 * p[b + 1] + l3 * p[c + 1];
+      }
+    }
+    return null;
+  };
+  let checked = 0;
+  for (let i = 0; i < road.positions.length; i += 3 * 4) {
+    const x = road.positions[i + 3], z = road.positions[i + 5]; // an edge vertex
+    const cx = (road.positions[i + 3] + road.positions[i + 6]) / 2, cz = (road.positions[i + 5] + road.positions[i + 8]) / 2;
+    const yr = yAt([road], cx, cz), yg = yAt(grass, cx, cz);
+    if (yr !== null && yg !== null) {
+      assert.ok(yr > yg + 0.02, `road ${yr.toFixed(2)} above ground ${yg.toFixed(2)} at ${x.toFixed(0)},${z.toFixed(0)}`);
+      checked++;
+    }
+  }
+  assert.ok(checked > 20, 'checked ' + checked);
+});
+
+test('area mode builds roads, buildings and trees', () => {
+  const [n, w] = ll(-350, -350), [s, e] = ll(350, 350);
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, osm }, { start: ll(0, 50) });
+  assert.equal(t.stats.buildings, 1);
+  assert.ok(t.stats.trees > 50, 'trees ' + t.stats.trees);
+  assert.ok(t.meshes.some((m) => m.surface === 'WALL'));
+  // Walls face outwards.
+  const wall = t.meshes.find((m) => m.surface === 'WALL');
+  let cx = 0, cz = 0;
+  const vc = wall.positions.length / 3;
+  for (let i = 0; i < vc; i++) { cx += wall.positions[i * 3]; cz += wall.positions[i * 3 + 2]; }
+  cx /= vc; cz /= vc;
+  for (let i = 0; i < vc; i++) {
+    const dx = wall.positions[i * 3] - cx, dz = wall.positions[i * 3 + 2] - cz;
+    assert.ok(dx * wall.normals[i * 3] + dz * wall.normals[i * 3 + 2] > 0, 'wall normal points out');
+  }
+  // The grid sits on the residential road (z = 50) near the requested start.
+  const g = t.spawns.grid[0];
+  assert.ok(Math.abs(g[14] - 50) < 3, 'start on the road, z=' + g[14]);
+});
+
+test('KN5 round trip and track package', () => {
+  const route = [ll(-200, 0), ll(200, 0)];
+  const t = buildTrack({ route, dem: hills, osm }, { corridor: 80 });
+  const pkg = packageTrack(t, { name: 'Test Road' }, { textures: fakeTextures });
+  assert.equal(pkg.id, 'rd_test_road');
+  const kn5 = pkg.files['content/tracks/rd_test_road/rd_test_road.kn5'];
+  assert.ok(kn5 instanceof Uint8Array);
+  const model = readKn5(kn5);
+  assert.equal(model.version, 5);
+  const nodes = collectNodes(model.root);
+  const names = nodes.map((n) => n.name);
+  for (const n of ['AC_START_0', 'AC_PIT_0', 'AC_HOTLAP_START_0', 'AC_TIME_0_L', 'AC_TIME_0_R']) assert.ok(names.includes(n), n);
+  assert.ok(names.some((n) => /^\d+ROAD$/.test(n)));
+  assert.ok(names.some((n) => /^\d+GRASS$/.test(n)));
+  assert.equal(new Set(names).size, names.length, 'node names are unique');
+  const meshes = nodes.filter((n) => n.mesh);
+  assert.equal(meshes.length, t.meshes.length);
+  for (const m of meshes) {
+    assert.ok(m.material < model.materials.length);
+    const tex = model.materials[m.material].samplers[0].texture;
+    assert.ok(model.textures.some((x) => x.name === tex), 'texture present ' + tex);
+  }
+  // Geometry survives the round trip.
+  assert.deepEqual(Array.from(meshes[0].mesh.indices), Array.from(t.meshes[0].indices));
+  assert.ok(Math.abs(meshes[0].mesh.positions[1] - t.meshes[0].positions[1]) < 1e-4);
+  // Spawn faces along the route (+X here), so its forward row is +X.
+  const start = nodes.find((n) => n.name === 'AC_START_0').matrix;
+  assert.ok(start[8] > 0.99, 'forward row points east: ' + start.slice(8, 11));
+  const ui = JSON.parse(pkg.files['content/tracks/rd_test_road/ui/ui_track.json']);
+  assert.equal(ui.name, 'Test Road');
+  assert.equal(ui.pitboxes, '8');
+  assert.match(pkg.files['content/tracks/rd_test_road/data/surfaces.ini'], /KEY=ROAD/);
+});
+
+test('writeKn5 writes a minimal file that reads back', () => {
+  const bytes = writeKn5({
+    textures: [{ name: 't.png', data: new Uint8Array([1, 2, 3]) }],
+    materials: [{ name: 'm', shader: 'ksPerPixel', properties: [{ name: 'ksDiffuse', a: 0.5 }], samplers: [{ name: 'txDiffuse', slot: 0, texture: 't.png' }] }],
+    root: {
+      name: 'root',
+      children: [
+        { name: '1ROAD', material: 0, mesh: { positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 0, 1]), normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), uvs: new Float32Array([0, 0, 1, 0, 0, 1]), indices: new Uint16Array([0, 2, 1]) } },
+        { name: 'AC_START_0', matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1], children: [] },
+      ],
+    },
+  });
+  const m = readKn5(bytes);
+  assert.equal(m.materials[0].properties[0].a, 0.5);
+  assert.equal(m.root.children[0].name, '1ROAD');
+  assert.deepEqual(m.root.children[1].matrix.slice(12), [5, 6, 7, 1]);
+  assert.deepEqual(Array.from(m.root.children[0].mesh.uvs), [0, 0, 1, 0, 0, 1]);
+});
+
+test('DDS encoder writes a header and full mip chain', async () => {
+  const { encodeDDS } = await import('../src/core/dds.js');
+  const rgba = new Uint8Array(8 * 4 * 4).fill(200);
+  const dds = encodeDDS(rgba, 8, 4);
+  const v = new DataView(dds.buffer);
+  assert.equal(String.fromCharCode(...dds.subarray(0, 4)), 'DDS ');
+  assert.equal(v.getUint32(12, true), 4);
+  assert.equal(v.getUint32(16, true), 8);
+  assert.equal(v.getUint32(28, true), 4); // 8x4, 4x2, 2x1, 1x1
+  assert.equal(dds.length, 128 + (32 + 8 + 2 + 1) * 4);
+});
+
+test('tunnels go straight through hills; bridges stay level', () => {
+  // A 120 m high hill centred at x = 0, and a valley at x = 600.
+  const dem = {
+    heightAt(lat, lon) {
+      const [x] = proj.toXZ(lat, lon);
+      return 500 + 120 * Math.exp(-((x / 250) ** 2)) - 40 * Math.exp(-(((x - 600) / 60) ** 2));
+    },
+  };
+  const route = [ll(-700, 0), ll(800, 0)];
+  const roads = [
+    { id: 5, tags: { highway: 'primary', tunnel: 'yes' }, pts: [ll(-400, 0), ll(400, 0)] },
+    { id: 6, tags: { highway: 'primary', bridge: 'yes' }, pts: [ll(520, 0), ll(680, 0)] },
+  ];
+  const t = buildTrack({ route, dem, osm: { roads } }, { corridor: 100, sideRoads: false, buildings: false, trees: false });
+  const main = t.allRoads.find((r) => r.main);
+  const hAt = (x) => {
+    let best = 0, bd = Infinity;
+    main.pts.forEach((p, i) => { const dd = Math.abs(p[0] - x); if (dd < bd) { bd = dd; best = main.h[i]; } });
+    return best;
+  };
+  // Inside the tunnel the road stays near portal level, far below the hilltop.
+  assert.ok(hAt(0) < hAt(-400) + 25, `tunnel middle ${hAt(0).toFixed(1)} vs portal ${hAt(-400).toFixed(1)}`);
+  // ...while the natural ground there is ~120 m higher than at the portals.
+  assert.ok(dem.heightAt(...ll(0, 0)) - dem.heightAt(...ll(-400, 0)) > 100);
+  // The bridge doesn't dip into the valley.
+  assert.ok(hAt(600) > hAt(520) - 8, `bridge ${hAt(600).toFixed(1)} vs abutment ${hAt(520).toFixed(1)}`);
+  assert.ok(t.meshes.some((m) => m.material === 'concrete' && m.surface === 'WALL'), 'tunnel walls');
+  assert.ok(t.meshes.some((m) => m.material === 'rail'), 'bridge railings');
+  // Max grade on the main road stays drivable.
+  for (let i = 1; i < main.pts.length; i++) {
+    const run = Math.hypot(main.pts[i][0] - main.pts[i - 1][0], main.pts[i][1] - main.pts[i - 1][1]);
+    assert.ok(Math.abs(main.h[i] - main.h[i - 1]) / run < 0.21);
+  }
+});

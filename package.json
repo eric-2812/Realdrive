@@ -1,0 +1,21 @@
+{
+  "name": "realdrive",
+  "version": "0.1.0",
+  "description": "Free, open-source generator of real-world driving tracks for Assetto Corsa from OpenStreetMap data.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1",
+    "leaflet": "^1.9.4",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "vite": "^6.0.0"
+  }
+}

@@ -1,0 +1,394 @@
+import './style.css';
+import JSZip from 'jszip';
+import { MapEditor } from './ui/map.js';
+import { Viewer } from './ui/viewer.js';
+import { applyI18n, getLang, setLang, t } from './ui/i18n.js';
+import { materialTextures } from './ui/textures.js';
+import { mapImage, outlineImage } from './ui/images.js';
+import { fetchOsm } from './data/overpass.js';
+import { fetchElevation } from './data/terrain.js';
+import { reverseGeocode, searchPlace } from './data/geocode.js';
+import { importFile } from './data/fileimport.js';
+import { packageTrack, slugify } from './core/acpack.js';
+
+const MAX_AREA_KM2 = 12;
+const MAX_ROUTE_KM = 80;
+
+const $ = (s) => document.querySelector(s);
+const ui = {
+  hint: $('#mode-hint'),
+  status: $('#sel-status'),
+  log: $('#log'),
+  build: $('#btn-build'),
+  result: $('#result'),
+  name: $('#opt-name'),
+  corridor: $('#opt-corridor'),
+  width: $('#opt-width'),
+  elevation: $('#opt-elevation'),
+  side: $('#opt-side'),
+  buildings: $('#opt-buildings'),
+  trees: $('#opt-trees'),
+  snap: $('#opt-snap'),
+};
+
+let viewer = null;
+let last = null; // {pkg, zipBlob}
+let job = null; // {abort, worker}
+let placeName = '';
+let routeStatus = '';
+
+// --- Language ---------------------------------------------------------------------
+function refreshLang() {
+  applyI18n();
+  for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === getLang()));
+  if (job) ui.build.textContent = t('cancel');
+  updateMode();
+  updateStatus();
+}
+for (const b of document.querySelectorAll('[data-lang]')) b.addEventListener('click', () => {
+  setLang(b.dataset.lang);
+  refreshLang();
+});
+
+// --- Map editor --------------------------------------------------------------------
+const editor = new MapEditor($('#map'), {
+  onChange: () => {
+    updateStatus();
+  },
+  onRouteStatus: (s) => {
+    routeStatus = s;
+    updateStatus();
+  },
+});
+
+function updateMode() {
+  const road = editor.mode === 'road';
+  for (const b of document.querySelectorAll('[data-mode]')) b.setAttribute('aria-selected', String(b.dataset.mode === editor.mode));
+  ui.hint.textContent = road ? t('hintRoad') : t('hintArea');
+  $('#btn-reverse').hidden = !road;
+  $('#btn-view').hidden = road;
+  $('#snap-row').hidden = !road;
+  $('#corridor-row').hidden = !road;
+  $('#width-row').hidden = !road;
+  $('#side-row').hidden = !road;
+}
+
+function selectionProblem() {
+  const s = editor.summary();
+  if (editor.mode === 'road' && s.km > MAX_ROUTE_KM) return t('tooLongRoute', MAX_ROUTE_KM);
+  if (editor.mode === 'area' && s.km2 > MAX_AREA_KM2) return t('tooBigArea', MAX_AREA_KM2);
+  return null;
+}
+
+function updateStatus() {
+  const sel = editor.selection();
+  const s = editor.summary();
+  let text = t('nothing');
+  if (sel) text = editor.mode === 'road' ? t('routeKm', s.km, s.points) : t('areaKm', s.km2);
+  if (editor.mode === 'road' && routeStatus === 'loading') text = t('routeLoading');
+  const problem = sel && selectionProblem();
+  const failed = editor.mode === 'road' && routeStatus === 'failed' && editor.waypoints.length >= 2;
+  ui.status.textContent = problem || (failed ? `${text} · ${t('routeFailed')}` : text);
+  ui.status.classList.toggle('warn', !!problem || failed);
+  if (!job) ui.build.disabled = !sel || !!problem;
+}
+
+for (const b of document.querySelectorAll('[data-mode]')) b.addEventListener('click', () => {
+  editor.setMode(b.dataset.mode);
+  updateMode();
+});
+$('#btn-undo').addEventListener('click', () => editor.undo());
+$('#btn-reverse').addEventListener('click', () => editor.reverse());
+$('#btn-clear').addEventListener('click', () => editor.clear());
+$('#btn-view').addEventListener('click', () => editor.useView());
+ui.snap.addEventListener('change', () => editor.setSnap(ui.snap.checked));
+
+const showCorridor = () => {
+  $('#out-corridor').textContent = `${ui.corridor.value} m`;
+  editor.setCorridor(+ui.corridor.value);
+};
+const showWidth = () => ($('#out-width').textContent = `${ui.width.value} m`);
+ui.corridor.addEventListener('input', showCorridor);
+ui.width.addEventListener('input', showWidth);
+
+// --- Search ---------------------------------------------------------------------------
+const results = $('#search-results');
+$('#search').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const q = $('#search-input').value.trim();
+  if (!q) return;
+  results.hidden = false;
+  results.innerHTML = '<li>…</li>';
+  try {
+    const found = await searchPlace(q);
+    results.innerHTML = '';
+    if (!found.length) results.innerHTML = '<li>—</li>';
+    for (const place of found) {
+      const li = document.createElement('li');
+      li.tabIndex = 0;
+      li.textContent = place.name;
+      const go = () => {
+        editor.flyTo(place);
+        placeName = place.name.split(',')[0];
+        if (!ui.name.value) ui.name.placeholder = placeName;
+        results.hidden = true;
+      };
+      li.addEventListener('click', go);
+      li.addEventListener('keydown', (ev) => ev.key === 'Enter' && go());
+      results.appendChild(li);
+    }
+  } catch (err) {
+    results.innerHTML = `<li>${t('error')}: ${err.message}</li>`;
+  }
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#search')) results.hidden = true;
+});
+
+// --- Tabs ------------------------------------------------------------------------------
+function showTab(tab) {
+  for (const b of document.querySelectorAll('[data-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+  $('#map').hidden = tab !== 'map';
+  $('#viewer').hidden = tab !== '3d';
+  if (tab === 'map') editor.map.invalidateSize();
+  if (tab === '3d') viewer?.resize();
+}
+for (const b of document.querySelectorAll('[data-tab]')) b.addEventListener('click', () => showTab(b.dataset.tab));
+
+// --- Log ----------------------------------------------------------------------------------
+function log(text, cls = '') {
+  const li = document.createElement('li');
+  li.textContent = text;
+  if (cls) li.className = cls;
+  ui.log.appendChild(li);
+  return li;
+}
+
+// --- Build ----------------------------------------------------------------------------------
+function runWorker(payload, transfer, onProgress) {
+  const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  job.worker = worker;
+  return new Promise((resolve, reject) => {
+    worker.onmessage = (e) => {
+      if (e.data.progress) return onProgress(e.data.progress);
+      worker.terminate();
+      if (e.data.error) reject(new Error(e.data.error));
+      else resolve(e.data.track);
+    };
+    worker.onerror = (e) => {
+      worker.terminate();
+      reject(new Error(e.message || 'Worker failed'));
+    };
+    worker.postMessage({ id: 1, ...payload }, transfer);
+  });
+}
+
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+async function build() {
+  if (job) {
+    job.abort.abort();
+    job.worker?.terminate();
+    return;
+  }
+  const sel = editor.selection();
+  if (!sel || selectionProblem()) return;
+  job = { abort: new AbortController() };
+  const signal = job.abort.signal;
+  ui.build.textContent = t('cancel');
+  ui.result.hidden = true;
+  ui.log.innerHTML = '';
+  last = null;
+  try {
+    const route = sel.route || null;
+    const corridor = +ui.corridor.value;
+    const dataSel = route ? { route, corridor } : { box: sel.box };
+    // Roads are always fetched: even a lone road needs them to find its bridges and tunnels.
+    const li = log(t('stOsm'));
+    const osm = await fetchOsm(dataSel, { buildings: ui.buildings.checked, trees: ui.trees.checked }, { signal, log: (m) => log(m) });
+    li.textContent = t('stOsmDone', osm.roads.length, osm.buildings.length);
+    let elevation = null;
+    const transfer = [];
+    if (ui.elevation.checked) {
+      const li = log(t('stDem', 0, '…'));
+      elevation = await fetchElevation(dataSel, { signal, onProgress: (d, n) => (li.textContent = t('stDem', d, n)) });
+      for (const tile of elevation.tiles) transfer.push(tile.heights.buffer);
+    }
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const stageLi = log('');
+    const opts = {
+      corridor,
+      routeWidth: +ui.width.value,
+      sideRoads: ui.side.checked,
+      buildings: ui.buildings.checked,
+      trees: ui.trees.checked,
+      start: sel.start,
+    };
+    const track = await runWorker({ route, box: sel.box || null, osm, elevation, opts }, transfer, (stage) => {
+      stageLi.textContent = t('stBuild')[stage] || stage;
+    });
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    stageLi.textContent = t('stDone', track.stats);
+
+    if (!viewer) viewer = new Viewer($('#viewer'));
+    $('[data-tab="3d"]').disabled = false;
+    showTab('3d');
+    viewer.show(track);
+    await nextFrame();
+
+    const packLi = log(t('stPack'));
+    const name = ui.name.value.trim() || placeName || ui.name.placeholder || 'RealDrive';
+    const where = await reverseGeocode(track.center[0], track.center[1]);
+    const [preview, outline, map] = await Promise.all([viewer.snapshot(), outlineImage(track), mapImage(track)]);
+    const pkg = packageTrack(track, { name, ...where }, { textures: materialTextures(), preview, outline, map });
+    const zip = new JSZip();
+    for (const [path, data] of Object.entries(pkg.files)) zip.file(path, data);
+    const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+    last = { pkg, zipBlob, name };
+    packLi.textContent = t('stZip', zipBlob.size / 1e6);
+    packLi.className = 'ok';
+    ui.result.hidden = false;
+    $('#btn-install').hidden = !('showDirectoryPicker' in window);
+  } catch (err) {
+    if (err.name === 'AbortError' || signal.aborted) log(t('cancel'), 'err');
+    else {
+      console.error(err);
+      log(`${t('error')}: ${err.message}`, 'err');
+    }
+  } finally {
+    job = null;
+    ui.build.textContent = t('build');
+    updateStatus();
+  }
+}
+ui.build.addEventListener('click', build);
+
+function saveBlob(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+
+$('#btn-download').addEventListener('click', () => {
+  if (last) saveBlob(last.zipBlob, `${last.pkg.id}.zip`);
+});
+
+$('#btn-install').addEventListener('click', async () => {
+  if (!last) return;
+  try {
+    const li = log(t('pickAcFolder'));
+    const root = await window.showDirectoryPicker({ id: 'assettocorsa', mode: 'readwrite' });
+    try {
+      await root.getDirectoryHandle('content');
+    } catch {
+      li.textContent = t('notAcFolder');
+      li.className = 'err';
+      return;
+    }
+    for (const [path, data] of Object.entries(last.pkg.files)) {
+      if (!path.startsWith('content/')) continue;
+      const parts = path.split('/');
+      let dir = root;
+      for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true });
+      const fh = await dir.getFileHandle(parts.at(-1), { create: true });
+      const w = await fh.createWritable();
+      await w.write(data);
+      await w.close();
+    }
+    li.textContent = t('installed', last.pkg.id);
+    li.className = 'ok';
+  } catch (err) {
+    if (err.name !== 'AbortError') log(`${t('error')}: ${err.message}`, 'err');
+  }
+});
+
+$('#btn-tour').addEventListener('click', () => {
+  showTab('3d');
+  viewer?.startTour();
+});
+
+function projectJson() {
+  return {
+    realdrive: 1,
+    name: ui.name.value,
+    selection: editor.toJSON(),
+    options: {
+      corridor: +ui.corridor.value,
+      width: +ui.width.value,
+      elevation: ui.elevation.checked,
+      side: ui.side.checked,
+      buildings: ui.buildings.checked,
+      trees: ui.trees.checked,
+      snap: ui.snap.checked,
+    },
+  };
+}
+
+$('#btn-save').addEventListener('click', () => {
+  const json = JSON.stringify(projectJson(), null, 1);
+  saveBlob(new Blob([json], { type: 'application/json' }), `${slugify(ui.name.value || placeName || 'track')}.realdrive.json`);
+});
+
+function loadProject(p) {
+  const o = p.options || {};
+  if (p.name) ui.name.value = p.name;
+  if (o.corridor) ui.corridor.value = o.corridor;
+  if (o.width) ui.width.value = o.width;
+  for (const k of ['elevation', 'side', 'buildings', 'trees', 'snap']) if (k in o) ui[k].checked = !!o[k];
+  showCorridor();
+  showWidth();
+  editor.snap = ui.snap.checked;
+  editor.load(p.selection || {});
+  updateMode();
+}
+
+// --- Drag and drop ---------------------------------------------------------------------------
+const drop = $('#drop');
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+window.addEventListener('dragenter', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  drop.hidden = false;
+});
+window.addEventListener('dragover', (e) => {
+  if (hasFiles(e)) e.preventDefault();
+});
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) drop.hidden = true;
+});
+window.addEventListener('drop', async (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  drop.hidden = true;
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  try {
+    const r = await importFile(file);
+    showTab('map');
+    if (r.project) loadProject(r.project);
+    else if (r.route) {
+      editor.loadRoute(r.route);
+      updateMode();
+    } else if (r.box) {
+      editor.loadBox(r.box);
+      updateMode();
+    }
+    if (!ui.name.value) ui.name.value = file.name.replace(/\.(realdrive\.json|gpx|kml|geojson|json)$/i, '');
+  } catch (err) {
+    ui.log.innerHTML = '';
+    log(`${t('error')}: ${err.message}`, 'err');
+  }
+});
+
+// --- Start -----------------------------------------------------------------------------------
+showCorridor();
+showWidth();
+refreshLang();
