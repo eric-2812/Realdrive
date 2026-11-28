@@ -73,7 +73,7 @@ export class Viewer {
     this.stopTour();
     for (const c of [...this.group.children]) {
       this.group.remove(c);
-      c.geometry?.dispose();
+      if (c.geometry !== this.markGeo) c.geometry?.dispose();
     }
     for (const m of track.meshes) {
       const g = new THREE.BufferGeometry();
@@ -85,9 +85,12 @@ export class Viewer {
       this.group.add(new THREE.Mesh(g, this.materials[m.material]));
     }
     // Start grid: small red markers.
-    const markGeo = new THREE.ConeGeometry(0.9, 2.4, 10);
-    markGeo.rotateX(Math.PI / 2);
-    const markMat = new THREE.MeshBasicMaterial({ color: 0xe5484d });
+    if (!this.markGeo) {
+      this.markGeo = new THREE.ConeGeometry(0.9, 2.4, 10);
+      this.markGeo.rotateX(Math.PI / 2);
+      this.markMat = new THREE.MeshBasicMaterial({ color: 0xe5484d });
+    }
+    const markGeo = this.markGeo, markMat = this.markMat;
     for (const mat of track.spawns?.grid || []) {
       const mk = new THREE.Mesh(markGeo, markMat);
       mk.matrixAutoUpdate = false;

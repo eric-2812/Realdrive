@@ -1,15 +1,17 @@
 import './style.css';
-import JSZip from 'jszip';
 import { MapEditor } from './ui/map.js';
-import { Viewer } from './ui/viewer.js';
 import { applyI18n, getLang, setLang, t } from './ui/i18n.js';
-import { materialTextures } from './ui/textures.js';
-import { mapImage, outlineImage } from './ui/images.js';
 import { fetchOsm } from './data/overpass.js';
 import { fetchElevation } from './data/terrain.js';
 import { reverseGeocode, searchPlace } from './data/geocode.js';
 import { importFile } from './data/fileimport.js';
-import { packageTrack, slugify } from './core/acpack.js';
+import { slugify } from './core/acpack.js';
+
+// The 3D preview, textures and zip code are heavy (three.js, JSZip): load them only when building.
+const loadBuildTools = () =>
+  Promise.all([import('./ui/viewer.js'), import('./ui/textures.js'), import('./ui/images.js'), import('./core/acpack.js'), import('jszip')]).then(
+    ([viewerMod, texMod, imgMod, packMod, zipMod]) => ({ ...viewerMod, ...texMod, ...imgMod, ...packMod, JSZip: zipMod.default }),
+  );
 
 const MAX_AREA_KM2 = 12;
 const MAX_ROUTE_KM = 80;
@@ -40,6 +42,7 @@ let routeStatus = '';
 // --- Language ---------------------------------------------------------------------
 function refreshLang() {
   applyI18n();
+  if (placeName) ui.name.placeholder = placeName;
   for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === getLang()));
   if (job) ui.build.textContent = t('cancel');
   updateMode();
@@ -52,6 +55,7 @@ for (const b of document.querySelectorAll('[data-lang]')) b.addEventListener('cl
 
 // --- Map editor --------------------------------------------------------------------
 const editor = new MapEditor($('#map'), {
+  labels: { map: t('layerMap'), satellite: t('layerSat'), terrain: t('layerTerrain') },
   onChange: () => {
     updateStatus();
   },
@@ -88,9 +92,10 @@ function updateStatus() {
   if (editor.mode === 'road' && routeStatus === 'loading') text = t('routeLoading');
   const problem = sel && selectionProblem();
   const failed = editor.mode === 'road' && routeStatus === 'failed' && editor.waypoints.length >= 2;
-  ui.status.textContent = problem || (failed ? `${text} · ${t('routeFailed')}` : text);
+  ui.status.textContent = problem || (failed ? `${text}. ${t('routeFailed')}` : text);
   ui.status.classList.toggle('warn', !!problem || failed);
-  if (!job) ui.build.disabled = !sel || !!problem;
+  const routing = editor.mode === 'road' && routeStatus === 'loading';
+  if (!job) ui.build.disabled = !sel || !!problem || routing;
 }
 
 for (const b of document.querySelectorAll('[data-mode]')) b.addEventListener('click', () => {
@@ -138,7 +143,10 @@ $('#search').addEventListener('submit', async (e) => {
       results.appendChild(li);
     }
   } catch (err) {
-    results.innerHTML = `<li>${t('error')}: ${err.message}</li>`;
+    results.innerHTML = '';
+    const li = document.createElement('li');
+    li.textContent = `${t('error')}: ${err.message}`;
+    results.appendChild(li);
   }
 });
 document.addEventListener('click', (e) => {
@@ -169,6 +177,7 @@ function runWorker(payload, transfer, onProgress) {
   const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   job.worker = worker;
   return new Promise((resolve, reject) => {
+    job.rejectWorker = reject;
     worker.onmessage = (e) => {
       if (e.data.progress) return onProgress(e.data.progress);
       worker.terminate();
@@ -189,6 +198,7 @@ async function build() {
   if (job) {
     job.abort.abort();
     job.worker?.terminate();
+    job.rejectWorker?.(new DOMException('Aborted', 'AbortError'));
     return;
   }
   const sel = editor.selection();
@@ -207,6 +217,8 @@ async function build() {
     const li = log(t('stOsm'));
     const osm = await fetchOsm(dataSel, { buildings: ui.buildings.checked, trees: ui.trees.checked }, { signal, log: (m) => log(m) });
     li.textContent = t('stOsmDone', osm.roads.length, osm.buildings.length);
+    // An area with no streets can't become a track: stop before downloading the terrain.
+    if (!route && !osm.roads.length) throw new Error('There are no roads in the selection.');
     let elevation = null;
     const transfer = [];
     if (ui.elevation.checked) {
@@ -215,6 +227,7 @@ async function build() {
       for (const tile of elevation.tiles) transfer.push(tile.heights.buffer);
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const toolsPromise = loadBuildTools();
     const stageLi = log('');
     const opts = {
       corridor,
@@ -230,7 +243,9 @@ async function build() {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     stageLi.textContent = t('stDone', track.stats);
 
-    if (!viewer) viewer = new Viewer($('#viewer'));
+    const tools = await toolsPromise;
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (!viewer) viewer = new tools.Viewer($('#viewer'));
     $('[data-tab="3d"]').disabled = false;
     showTab('3d');
     viewer.show(track);
@@ -239,9 +254,9 @@ async function build() {
     const packLi = log(t('stPack'));
     const name = ui.name.value.trim() || placeName || ui.name.placeholder || 'RealDrive';
     const where = await reverseGeocode(track.center[0], track.center[1]);
-    const [preview, outline, map] = await Promise.all([viewer.snapshot(), outlineImage(track), mapImage(track)]);
-    const pkg = packageTrack(track, { name, ...where }, { textures: materialTextures(), preview, outline, map });
-    const zip = new JSZip();
+    const [preview, outline, map] = await Promise.all([viewer.snapshot(), tools.outlineImage(track), tools.mapImage(track)]);
+    const pkg = tools.packageTrack(track, { name, ...where }, { textures: tools.materialTextures(), preview, outline, map });
+    const zip = new tools.JSZip();
     for (const [path, data] of Object.entries(pkg.files)) zip.file(path, data);
     const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
     last = { pkg, zipBlob, name };
@@ -250,10 +265,11 @@ async function build() {
     ui.result.hidden = false;
     $('#btn-install').hidden = !('showDirectoryPicker' in window);
   } catch (err) {
-    if (err.name === 'AbortError' || signal.aborted) log(t('cancel'), 'err');
+    if (err.name === 'AbortError' || signal.aborted) log(t('cancelled'), 'err');
     else {
       console.error(err);
-      log(`${t('error')}: ${err.message}`, 'err');
+      const msg = err.code === 'OSM_BUSY' ? t('osmBusy') : /^Nothing selected|no roads/i.test(err.message) ? t('nothingHere') : err.message;
+      log(`${t('error')}: ${msg}`, 'err');
     }
   } finally {
     job = null;

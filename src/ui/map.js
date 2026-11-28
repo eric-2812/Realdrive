@@ -9,22 +9,27 @@ const dotIcon = (cls, label = '') =>
   L.divIcon({ className: 'rd-pin ' + cls, html: label ? `<span>${label}</span>` : '', iconSize: [22, 22], iconAnchor: [11, 11] });
 
 export class MapEditor {
-  constructor(el, { onChange = () => {}, onRouteStatus = () => {} } = {}) {
+  constructor(el, { onChange = () => {}, onRouteStatus = () => {}, labels = {} } = {}) {
     this.onChange = onChange;
     this.onRouteStatus = onRouteStatus;
-    this.map = L.map(el, { zoomControl: true, worldCopyJump: true }).setView([42.53, 1.58], 12);
-    this.base = {
-      map: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    this.map = L.map(el, { zoomControl: true, worldCopyJump: true, zoomSnap: 0.5 }).setView([42.53, 1.58], 12);
+    const osm = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+    const base = {
+      [labels.map || 'Map']: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+        attribution: osm,
       }),
-      topo: L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
+      [labels.satellite || 'Satellite']: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        maxZoom: 19,
+        attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics',
+      }),
+      [labels.terrain || 'Terrain']: L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
         maxZoom: 17,
-        attribution: 'Map: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA), &copy; OpenStreetMap',
+        attribution: `${osm}, <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA)`,
       }),
     };
-    this.base.map.addTo(this.map);
-    L.control.layers({ 'OpenStreetMap': this.base.map, 'OpenTopoMap': this.base.topo }, null, { position: 'topright' }).addTo(this.map);
+    Object.values(base)[0].addTo(this.map);
+    L.control.layers(base, null, { position: 'topright' }).addTo(this.map);
 
     this.mode = 'road';
     this.waypoints = [];
@@ -99,6 +104,8 @@ export class MapEditor {
     this.waypoints = Array.from({ length: n }, (_, i) => pts[Math.round((i * (pts.length - 1)) / (n - 1))]);
     this.route = pts;
     this.snapped = false;
+    this.routeToken++;
+    this.onRouteStatus('');
     this.redraw();
     this.fit();
     this.onChange();
@@ -141,6 +148,8 @@ export class MapEditor {
 
   clear() {
     if (this.mode === 'road') {
+      this.routeToken++;
+      this.onRouteStatus('');
       this.waypoints = [];
       this.route = [];
       this.snapped = false;
@@ -201,6 +210,7 @@ export class MapEditor {
   async updateRoute() {
     const token = ++this.routeToken;
     if (this.waypoints.length < 2) {
+      this.onRouteStatus('');
       this.route = this.waypoints.slice();
       this.snapped = false;
       this.redraw();
@@ -208,6 +218,7 @@ export class MapEditor {
       return;
     }
     if (!this.snap) {
+      this.onRouteStatus('');
       this.route = this.waypoints.slice();
       this.snapped = false;
       this.redraw();
@@ -243,8 +254,9 @@ export class MapEditor {
     if (this.mode === 'road') {
       if (this.route.length >= 2) {
         L.polyline(this.route, { className: 'rd-corridor', weight: Math.max(4, this.metresToPixels(this.corridor * 2)), interactive: false, lineCap: 'round', lineJoin: 'round' }).addTo(this.layer);
-        L.polyline(this.route, { className: 'rd-route-casing', weight: 7, interactive: false }).addTo(this.layer);
-        L.polyline(this.route, { className: 'rd-route', weight: 4, interactive: false }).addTo(this.layer);
+        // Drawn like a road: asphalt with a dashed centre line.
+        L.polyline(this.route, { className: 'rd-route', weight: 9, interactive: false, lineCap: 'round', lineJoin: 'round' }).addTo(this.layer);
+        L.polyline(this.route, { className: 'rd-route-line', weight: 2, dashArray: '7 9', interactive: false }).addTo(this.layer);
       }
       this.waypoints.forEach((p, i) => {
         const last = i === this.waypoints.length - 1;

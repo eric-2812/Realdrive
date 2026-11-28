@@ -77,5 +77,7 @@ export async function fetchOsm(selection, features, { signal, log = () => {} } =
       log(`Overpass ${new URL(url).host}: ${e.message}`);
     }
   }
-  throw new Error('OpenStreetMap servers are busy (' + (lastErr?.message || 'error') + '). Try again in a minute.');
+  const err = new Error('OpenStreetMap servers are busy (' + (lastErr?.message || 'error') + '). Try again in a minute.');
+  err.code = 'OSM_BUSY';
+  throw err;
 }

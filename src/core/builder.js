@@ -401,6 +401,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       }
     }
   }
+  if (!roads.length) throw new Error('There are no roads in the selection.');
   // Road edges, used to shape the terrain around roads. Main-road segments that sit
   // well above or below the natural ground also go in `deepIdx`, searched further out,
   // so cuttings and embankments get gentle slopes.
