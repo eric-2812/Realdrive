@@ -28,7 +28,8 @@ export function buildQuery({ box, route, corridor }, { buildings = true, trees =
     f = `(${box.south.toFixed(6)},${box.west.toFixed(6)},${box.north.toFixed(6)},${box.east.toFixed(6)})`;
   }
   const parts = [
-    `way["highway"~"^(${HIGHWAYS})$"]["area"!="yes"]${f};`,
+    // Parking aisles and driveways are countless in cities and add nothing to drive on.
+    `way["highway"~"^(${HIGHWAYS})$"]["area"!="yes"]["service"!~"^(parking_aisle|driveway|drive-through)$"]${f};`,
   ];
   if (buildings) parts.push(`way["building"]${f};`);
   if (trees) {

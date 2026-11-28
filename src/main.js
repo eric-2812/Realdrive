@@ -13,7 +13,8 @@ const loadBuildTools = () =>
     ([viewerMod, texMod, imgMod, packMod, zipMod]) => ({ ...viewerMod, ...texMod, ...imgMod, ...packMod, JSZip: zipMod.default }),
   );
 
-const MAX_AREA_KM2 = 12;
+const MAX_AREA_KM2 = 50;
+const BIG_AREA_KM2 = 12;
 const MAX_ROUTE_KM = 80;
 
 const $ = (s) => document.querySelector(s);
@@ -92,7 +93,8 @@ function updateStatus() {
   if (editor.mode === 'road' && routeStatus === 'loading') text = t('routeLoading');
   const problem = sel && selectionProblem();
   const failed = editor.mode === 'road' && routeStatus === 'failed' && editor.waypoints.length >= 2;
-  ui.status.textContent = problem || (failed ? `${text}. ${t('routeFailed')}` : text);
+  const big = sel && !problem && editor.mode === 'area' && s.km2 > BIG_AREA_KM2;
+  ui.status.textContent = problem || (failed ? `${text}. ${t('routeFailed')}` : big ? `${text}. ${t('bigArea')}` : text);
   ui.status.classList.toggle('warn', !!problem || failed);
   const routing = editor.mode === 'road' && routeStatus === 'loading';
   if (!job) ui.build.disabled = !sel || !!problem || routing;

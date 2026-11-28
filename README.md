@@ -14,7 +14,7 @@ Todo se genera en tu navegador: no hay servidor, ni cuenta, ni pagos, ni colas d
 
 1. **Dibuja**
    - **Carretera**: haz clic donde empieza y donde acaba. Los puntos se ajustan a la carretera real (OSRM). Añade puntos intermedios para elegir el camino, arrástralos para moverlos y haz clic derecho para quitarlos.
-   - **Zona**: haz clic en dos esquinas (o "Usar vista del mapa"). Se genera toda la red de calles de dentro. Arrastra la bandera a donde quieras salir.
+   - **Zona**: haz clic en dos esquinas (o "Usar vista del mapa"), hasta 50 km². Se genera toda la red de calles de dentro. Arrastra la bandera a donde quieras salir. En zonas grandes el terreno tiene menos detalle y se incluyen como máximo 20.000 edificios, los más cercanos a la bandera.
    - También puedes **arrastrar un archivo** al mapa: `.gpx`, `.kml`, `.geojson` o un proyecto `.realdrive.json` guardado antes.
 2. **Ponle nombre.**
 3. **Elige qué incluir**: relieve real, calles cercanas, edificios, árboles. En modo Carretera eliges también el ancho de la carretera y cuánto terreno se genera a cada lado.
@@ -87,7 +87,7 @@ No afiliado a Kunos Simulazioni ni a DrivEarth.
 Draw a road or an area on the map; RealDrive builds an Assetto Corsa track with the real terrain, streets, junctions, buildings and trees from OpenStreetMap, entirely in your browser. Download the `.zip` and drag it onto Content Manager (or extract it into your Assetto Corsa folder).
 
 - **Road mode**: click start and end; points snap to real roads. Choose the road width and how much land to build on each side.
-- **Area mode**: click two corners; every street inside is built. Drag the flag to pick the start.
+- **Area mode**: click two corners (up to 50 km²); every street inside is built. Drag the flag to pick the start. Large areas get coarser terrain and at most 20,000 buildings, nearest the flag first.
 - **Drag and drop** a `.gpx`, `.kml`, `.geojson` or a saved `.realdrive.json` project onto the map.
 - Writes KN5 v5 directly (DDS textures with mipmaps), with physics surfaces, start grid, pits, timing line, minimap and Content Manager previews.
 - Tunnels and bridges come from OSM tags; tunnels get walls and a roof, bridges get railings.

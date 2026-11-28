@@ -85,6 +85,17 @@ export function resample(pts, step) {
   return out;
 }
 
+/** Keep every original vertex (curves stay exact) and split segments longer than `maxStep`. */
+export function densify(pts, maxStep) {
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const [x0, z0] = pts[i - 1], [x1, z1] = pts[i];
+    const n = Math.ceil(Math.hypot(x1 - x0, z1 - z0) / maxStep);
+    for (let k = 1; k <= n; k++) out.push([x0 + ((x1 - x0) * k) / n, z0 + ((z1 - z0) * k) / n]);
+  }
+  return out;
+}
+
 /** Light Laplacian smoothing that keeps the end points fixed. */
 function smoothLine(pts, passes) {
   let p = pts;
@@ -291,6 +302,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     trees: true,
     gridSlots: 8,
     maxTrees: 20000,
+    maxBuildings: 20000,
     ...opts,
   };
   const { route, box, dem } = input;
@@ -378,6 +390,8 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     mainIdx = new SegmentIndex(16);
     mainIdx.addPolyline(mainLine, null);
   }
+  const selArea = mainLine ? cumulative(mainLine).at(-1) * 2 * Math.max(30, o.corridor) : (bounds.x1 - bounds.x0) * (bounds.z1 - bounds.z0);
+  const roadStep = selArea > 30e6 ? 8 : selArea > 10e6 ? 6 : 4;
   if (o.sideRoads || !route) {
     const keep = inner(BLEND + 4);
     for (const way of osm.roads) {
@@ -385,7 +399,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       const style = roadStyle(way.tags);
       let pts = dedupe(way.pts.map(([la, lo]) => proj.toXZ(la, lo)));
       if (pts.length < 2) continue;
-      pts = resample(pts, 3);
+      pts = densify(pts, roadStep);
       const k = mainIdx
         ? (x, z) => keep(x, z) && mainIdx.nearestDist(x, z, mainHalf + 2) > mainHalf - 0.5
         : keep;
@@ -472,10 +486,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
 
   // --- Terrain ------------------------------------------------------------------
   onProgress('terrain');
-  const area = mainLine
-    ? cumulative(mainLine).at(-1) * 2 * Math.max(30, o.corridor)
-    : (bounds.x1 - bounds.x0) * (bounds.z1 - bounds.z0);
-  const cell = o.terrainCell > 0 ? o.terrainCell : Math.min(12, Math.max(3, Math.sqrt(area / 400000)));
+  const cell = o.terrainCell > 0 ? o.terrainCell : Math.min(14, Math.max(3, Math.sqrt(selArea / 500000)));
   plateau = Math.max(1, cell * 0.75);
   const perChunk = Math.max(1, Math.round(CHUNK / cell));
   const cx0 = Math.floor(bounds.x0 / CHUNK), cx1 = Math.floor(bounds.x1 / CHUNK);
@@ -604,7 +615,18 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
   if (o.buildings) {
     onProgress('buildings');
     const keep = inner(4);
-    for (const bld of osm.buildings) {
+    const [sx, sz] = o.start ? proj.toXZ(o.start[0], o.start[1]) : mainLine ? mainLine[0] : [0, 0];
+    let list = osm.buildings;
+    if (list.length > o.maxBuildings) {
+      // Too many to keep the track light: keep the ones nearest the start.
+      const d2 = (b) => {
+        const [x, z] = proj.toXZ(b.pts[0][0], b.pts[0][1]);
+        return (x - sx) ** 2 + (z - sz) ** 2;
+      };
+      list = list.map((b) => [d2(b), b]).sort((a, b) => a[0] - b[0]).slice(0, Math.round(o.maxBuildings * 1.15)).map((e) => e[1]);
+    }
+    for (const bld of list) {
+      if (buildingCount >= o.maxBuildings) break;
       let poly = dedupe(bld.pts.map(([la, lo]) => proj.toXZ(la, lo)), 0.2);
       if (poly.length > 2 && Math.hypot(poly[0][0] - poly.at(-1)[0], poly[0][1] - poly.at(-1)[1]) < 0.3) poly.pop();
       if (poly.length < 3) continue;
