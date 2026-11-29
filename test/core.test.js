@@ -471,3 +471,42 @@ test('Spanish Cadastre building parts are parsed and only fill OSM gaps', async 
   assert.equal(out.buildings.length, 1, 'the part inside an OSM building is not duplicated');
   assert.equal(out.buildings[0].id, 'B_part1');
 });
+
+test('roads meet at junctions: same height where they overlap, no gaps', async () => {
+  const { mergeWays } = await import('../src/core/builder.js');
+  // A ridge the main road cuts through (grade limit), and a side road from the ridge top.
+  const ridge = { heightAt: (lat, lon) => { const [x, z] = proj.toXZ(lat, lon); return 18 * Math.exp(-((x / 35) ** 2)) + 0.05 * z; } };
+  const side = { id: 9, tags: { highway: 'residential' }, pts: [ll(5, 120), ll(3, 60), ll(0, 8)] };
+  const t = buildTrack({ route: [ll(-400, 0), ll(400, 0)], dem: ridge, osm: { roads: [side] } }, { corridor: 150, buildings: false, trees: false, roadside: false });
+  const meshes = t.meshes.filter((m) => m.surface === 'ROAD');
+  // Every point inside both carriageways must have (almost) one height.
+  const cellsH = [];
+  for (let x = -4; x <= 4; x += 0.5) for (let z = 1; z <= 6; z += 0.25) {
+    const hs = [];
+    for (const m of meshes) {
+      const p = m.positions;
+      for (let i = 0; i < m.indices.length; i += 3) {
+        const [a, b, c] = [m.indices[i] * 3, m.indices[i + 1] * 3, m.indices[i + 2] * 3];
+        const d = (p[b + 2] - p[c + 2]) * (p[a] - p[c]) + (p[c] - p[b]) * (p[a + 2] - p[c + 2]);
+        if (Math.abs(d) < 1e-9) continue;
+        const l1 = ((p[b + 2] - p[c + 2]) * (x - p[c]) + (p[c] - p[b]) * (z - p[c + 2])) / d;
+        const l2 = ((p[c + 2] - p[a + 2]) * (x - p[c]) + (p[a] - p[c]) * (z - p[c + 2])) / d;
+        if (l1 >= 0 && l2 >= 0 && 1 - l1 - l2 >= 0) hs.push(l1 * p[a + 1] + l2 * p[b + 1] + (1 - l1 - l2) * p[c + 1]);
+      }
+    }
+    if (hs.length > 1) cellsH.push(Math.max(...hs) - Math.min(...hs));
+  }
+  assert.ok(cellsH.length > 10, 'junction overlap found');
+  assert.ok(Math.max(...cellsH) < 0.12, `step at the junction ${Math.max(...cellsH).toFixed(2)} m`);
+  // The side road reaches into the main road.
+  const sideRoad = t.allRoads.find((r) => !r.main);
+  const end = sideRoad.pts.reduce((a, p) => (Math.abs(p[1]) < Math.abs(a[1]) ? p : a));
+  assert.ok(Math.abs(end[1]) < t.allRoads.find((r) => r.main).width / 2, 'side road ends on the main road');
+  // Split OSM ways that continue each other are merged.
+  const a = { id: 1, tags: { highway: 'residential' }, pts: [[0, 0], [0, 1]] };
+  const b = { id: 2, tags: { highway: 'residential' }, pts: [[0, 2], [0, 1]] };
+  const c = { id: 3, tags: { highway: 'primary' }, pts: [[0, 2], [1, 2]] };
+  const merged = mergeWays([a, b, c], (w) => w.tags.highway);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].pts.length, 3);
+});

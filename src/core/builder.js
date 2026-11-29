@@ -115,17 +115,168 @@ function smoothLine(pts, passes) {
 
 /** Split a polyline into runs where keep(x, z) is true. */
 function splitBy(pts, keep) {
+  // Where the line crosses the boundary, add the exact crossing point (found by
+  // bisection) so roads reach the edge instead of stopping at the last sample.
+  const edge = (a, b) => {
+    let lo = 0, hi = 1; // a is kept, b is not
+    for (let k = 0; k < 10; k++) {
+      const m = (lo + hi) / 2;
+      if (keep(a[0] + (b[0] - a[0]) * m, a[1] + (b[1] - a[1]) * m)) lo = m;
+      else hi = m;
+    }
+    return [a[0] + (b[0] - a[0]) * lo, a[1] + (b[1] - a[1]) * lo];
+  };
   const runs = [];
   let cur = [];
-  for (const p of pts) {
-    if (keep(p[0], p[1])) cur.push(p);
-    else {
-      if (cur.length >= 2) runs.push(cur);
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (keep(p[0], p[1])) {
+      if (!cur.length && i > 0) cur.push(edge(p, pts[i - 1]));
+      cur.push(p);
+    } else {
+      if (cur.length) cur.push(edge(pts[i - 1], p));
+      if (cur.length >= 2) runs.push(dedupe(cur, 0.05));
       cur = [];
     }
   }
-  if (cur.length >= 2) runs.push(cur);
-  return runs;
+  if (cur.length >= 2) runs.push(dedupe(cur, 0.05));
+  return runs.filter((r) => r.length >= 2);
+}
+
+/**
+ * Close the small gaps left where a road ends at another one (smoothing a road can move
+ * it a few metres away from the OSM node where a side street meets it). A road end that
+ * points at a nearby road is extended to that road's centre line.
+ */
+export function snapRoadEnds(roads, ground) {
+  const idx = new SegmentIndex(16);
+  roads.forEach((r, ri) => {
+    for (let i = 1; i < r.pts.length; i++) idx.add(r.pts[i - 1][0], r.pts[i - 1][1], r.pts[i][0], r.pts[i][1], { ri, half: r.width / 2 });
+  });
+  roads.forEach((r, ri) => {
+    if (r.main) return;
+    for (const atEnd of [false, true]) {
+      const n = r.pts.length;
+      const end = atEnd ? r.pts[n - 1] : r.pts[0];
+      const prev = atEnd ? r.pts[n - 2] : r.pts[1];
+      const tl = Math.hypot(end[0] - prev[0], end[1] - prev[1]) || 1;
+      const tx = (end[0] - prev[0]) / tl, tz = (end[1] - prev[1]) / tl;
+      const hit = idx.best(end[0], end[1], 20, (d, sg) => {
+        if (sg.data.ri === ri) return Infinity;
+        const gap = d - sg.data.half;
+        const limit = roads[sg.data.ri].main ? 12 : 4;
+        return gap > 0.2 && gap < limit ? gap : Infinity;
+      });
+      if (!hit || hit.score === Infinity) continue;
+      const sg = hit.seg;
+      const px = sg.x1 + (sg.x2 - sg.x1) * hit.t, pz = sg.z1 + (sg.z2 - sg.z1) * hit.t;
+      const vx = px - end[0], vz = pz - end[1];
+      const vl = Math.hypot(vx, vz) || 1;
+      if ((vx * tx + vz * tz) / vl < 0.6) continue; // the road doesn't head that way: a real dead end
+      // Reach half a metre into the other carriageway, not its centre: less overlap.
+      const reach = Math.max(0.3, vl - sg.data.half + 0.5);
+      const steps = Math.max(1, Math.ceil(reach / 3));
+      const add = [];
+      for (let k = 1; k <= steps; k++) add.push([end[0] + (vx / vl) * (reach * k) / steps, end[1] + (vz / vl) * (reach * k) / steps]);
+      r.pts = atEnd ? r.pts.concat(add) : add.reverse().concat(r.pts);
+    }
+    if (r.pts.length !== r.h.length) {
+      const kinds = new Uint8Array(r.pts.length).fill(r.kinds[0]);
+      r.kinds = kinds;
+      r.h = profile(r.pts, kinds, ground, false);
+    }
+  });
+  anchorJunctions(roads);
+}
+
+/**
+ * Make each road meet the road it runs into at that road's height: the end of the minor
+ * road is lifted or lowered to match, ramping back to its own profile over at least
+ * 20 m (no steeper than 12 %). The main road and bigger roads win.
+ */
+export function anchorJunctions(roads) {
+  const idx = new SegmentIndex(16);
+  roads.forEach((r, ri) => {
+    for (let i = 1; i < r.pts.length; i++) idx.add(r.pts[i - 1][0], r.pts[i - 1][1], r.pts[i][0], r.pts[i][1], { ri, i });
+  });
+  const rank = (r) => (r.main ? 100 : r.level);
+  // Bigger roads first, so a chain of junctions settles from the main road outwards.
+  const order = roads.map((r, ri) => ri).sort((a, b) => rank(roads[b]) - rank(roads[a]));
+  for (const ri of order) {
+    const r = roads[ri];
+    if (r.main) continue;
+    const d = cumulative(r.pts);
+    for (const atEnd of [false, true]) {
+      const end = atEnd ? r.pts.at(-1) : r.pts[0];
+      const hit = idx.best(end[0], end[1], 12, (dist, sg) => {
+        const o = roads[sg.data.ri];
+        if (sg.data.ri === ri || rank(o) < rank(r)) return Infinity;
+        return dist - o.width / 2 - 1 <= 0 ? dist : Infinity;
+      });
+      if (!hit || hit.score === Infinity) continue;
+      const o = roads[hit.seg.data.ri];
+      const k = hit.seg.data.i;
+      const target = o.h[k - 1] + (o.h[k] - o.h[k - 1]) * hit.t;
+      const delta = target - (atEnd ? r.h.at(-1) : r.h[0]);
+      if (Math.abs(delta) < 0.03 || Math.abs(delta) > 15) continue; // > 15 m: different levels, not a junction
+      const ramp = Math.max(20, Math.abs(delta) / 0.12);
+      const total = d.at(-1);
+      for (let i = 0; i < r.h.length; i++) {
+        const s = atEnd ? total - d[i] : d[i];
+        if (s >= ramp) continue;
+        const t = s / ramp;
+        r.h[i] += delta * (1 - t * t * (3 - 2 * t));
+      }
+    }
+  }
+}
+
+/**
+ * Join OSM ways that continue each other (same style, same structure, meeting at a node
+ * no other way touches), so a road split into many ways is built as one smooth ribbon.
+ */
+export function mergeWays(ways, keyOf) {
+  const nk = ([a, b]) => a.toFixed(7) + ',' + b.toFixed(7);
+  const touches = new Map();
+  for (const w of ways) for (const k of new Set(w.pts.map(nk))) touches.set(k, (touches.get(k) || 0) + 1);
+  const byEnd = new Map();
+  ways.forEach((w, i) => {
+    for (const k of [nk(w.pts[0]), nk(w.pts.at(-1))]) {
+      if (!byEnd.has(k)) byEnd.set(k, []);
+      byEnd.get(k).push(i);
+    }
+  });
+  const used = new Uint8Array(ways.length);
+  const out = [];
+  ways.forEach((w, i) => {
+    if (used[i]) return;
+    used[i] = 1;
+    let pts = w.pts.slice();
+    const key = keyOf(w);
+    const grow = (atEnd) => {
+      for (;;) {
+        const node = atEnd ? pts.at(-1) : pts[0];
+        const k = nk(node);
+        if (touches.get(k) !== 2) return;
+        const j = (byEnd.get(k) || []).find((c) => !used[c] && keyOf(ways[c]) === key);
+        if (j === undefined) return;
+        used[j] = 1;
+        let q = ways[j].pts.slice();
+        if (atEnd) {
+          if (nk(q[0]) !== k) q.reverse();
+          pts = pts.concat(q.slice(1));
+        } else {
+          if (nk(q.at(-1)) !== k) q.reverse();
+          pts = q.slice(0, -1).concat(pts);
+        }
+        if (nk(pts[0]) === nk(pts.at(-1))) return; // closed loop
+      }
+    };
+    grow(true);
+    grow(false);
+    out.push({ ...w, pts });
+  });
+  return out;
 }
 
 function polygonArea(poly) {
@@ -400,12 +551,18 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
   const roadStep = selArea > 30e6 ? 8 : selArea > 10e6 ? 6 : 4;
   if (o.sideRoads || !route) {
     const keep = inner(BLEND + 4);
-    for (const way of osm.roads) {
-      if (isTunnel(way.tags)) continue;
+    const styleKey = (w) => {
+      const st = roadStyle(w.tags);
+      return [st.mat, st.width, st.level, isBridge(w.tags) ? 1 : 0, w.tags.sidewalk || ''].join('|');
+    };
+    for (const way of mergeWays(osm.roads.filter((w) => !isTunnel(w.tags)), styleKey)) {
       const style = roadStyle(way.tags);
       let pts = dedupe(way.pts.map(([la, lo]) => proj.toXZ(la, lo)));
       if (pts.length < 2) continue;
-      pts = densify(pts, roadStep);
+      // Even spacing, then a light smoothing so OSM corners don't fold the ribbon.
+      const closed = pts.length > 3 && Math.hypot(pts[0][0] - pts.at(-1)[0], pts[0][1] - pts.at(-1)[1]) < 0.5;
+      pts = resample(pts, Math.min(roadStep, 3));
+      if (!closed && pts.length > 4) pts = smoothLine(pts, 2);
       const k = mainIdx
         ? (x, z) => keep(x, z) && mainIdx.nearestDist(x, z, mainHalf + 2) > mainHalf - 0.5
         : keep;
@@ -414,7 +571,8 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
         // Drop slivers that run alongside the main road (left over from parallel ways).
         if (mainIdx) {
           const near = run.filter(([x, z]) => mainIdx.nearestDist(x, z, mainHalf + style.width / 2 + 6) < mainHalf + style.width / 2 + 5).length;
-          if (near / run.length > 0.5) continue;
+          const touching = run.filter(([x, z]) => mainIdx.nearestDist(x, z, mainHalf + style.width / 2 + 2) < mainHalf + style.width / 2 + 1.5).length;
+          if (near / run.length > 0.5 || touching / run.length > 0.3) continue;
         }
         const kinds = new Uint8Array(run.length).fill(kind);
         roads.push({ pts: run, h: profile(run, kinds, smooth, false), kinds, ...style, id: way.id, tags: way.tags });
@@ -422,6 +580,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     }
   }
   if (!roads.length) throw new Error('There are no roads in the selection.');
+  snapRoadEnds(roads, smooth);
   // Towns: roads with buildings along them get pavements (unless OSM says there are none).
   const bcells = new Set();
   for (const b of osm.buildings) {
@@ -483,6 +642,33 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     const hit = roadIdx.best(x, z, radius + maxHalf, edgeScore);
     return hit ? hit.score : Infinity;
   };
+  /**
+   * Height of the road surface at (x, z), shared by every road: where roads meet, each
+   * one blends towards the others within JOIN metres of their edge, so overlapping
+   * surfaces at junctions sit at the same height. Roads more than LEVEL metres above or
+   * below `own` (bridges, flyovers) are left alone.
+   */
+  const JOIN = 6, LEVEL = 2.5;
+  const nearestPerRoad = new Map();
+  const surfaceAt = (x, z, own) => {
+    nearestPerRoad.clear();
+    roadIdx.forEach(x, z, maxHalf + JOIN, (d, sg, t) => {
+      const rid = sg.data.rid;
+      const prev = nearestPerRoad.get(rid);
+      if (!prev || d < prev.d) nearestPerRoad.set(rid, { d, sg, t });
+    });
+    let sw = 0, sh = 0;
+    for (const { d, sg, t } of nearestPerRoad.values()) {
+      const hr = sg.data.h1 + (sg.data.h2 - sg.data.h1) * t;
+      if (Math.abs(hr - own) > LEVEL) continue;
+      const e = d - sg.data.carriage;
+      const w = e <= 0 ? 1 : smoothstep(1 - e / JOIN);
+      if (w <= 0) continue;
+      sw += w;
+      sh += w * hr;
+    }
+    return sw > 0 ? sh / sw : own;
+  };
   const MAXW = 60;
   // Ground stays flat this far past the road edge, so coarse terrain triangles can't poke through.
   let plateau = 1;
@@ -503,7 +689,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     let g = r;
     if (hit && hit.score < 1) {
       const s = hit.seg.data;
-      const base = s.h1 + (s.h2 - s.h1) * hit.t - ROAD_UNDER;
+      const base = surfaceAt(x, z, s.h1 + (s.h2 - s.h1) * hit.t) - ROAD_UNDER;
       g = base + (r - base) * Math.max(0, Math.min(1, hit.score));
     }
     // Never let the ground rise above any road next to it (roads at different heights
@@ -511,7 +697,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     const low = roadIdx.best(x, z, plateau + maxHalf, (d, s, t) =>
       s.data.kind !== 2 && d - s.data.halfW <= plateau ? s.data.h1 + (s.data.h2 - s.data.h1) * t : Infinity,
     );
-    if (low && low.score !== Infinity) g = Math.min(g, low.score - ROAD_UNDER);
+    if (low && low.score !== Infinity) g = Math.min(g, surfaceAt(x, z, low.score) - ROAD_UNDER);
     return g;
   };
   /** True where terrain would cut through a tunnel tube (near the portals). */
@@ -615,12 +801,17 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       tx /= tl; tz /= tl;
       const nx = -tz, nz = tx;
       const [px, pz] = pts[i];
-      const y = r.h[i];
+      const own = r.h[i];
+      // Tunnels keep their own level; bridges blend with roads at their level (where they
+      // land), never with roads passing underneath (more than LEVEL apart).
+      const onStructure = r.kinds[i] === 2;
+      const y = onStructure ? own : surfaceAt(px, pz, own);
       frames.push({ x: px, z: pz, nx, nz, y, d: d[i], kind: r.kinds[i] });
       const section = offs.map((off, k) => {
         const x = px + nx * off, z = pz + nz * off;
         const edge = k === 0 || k === 3;
-        return [x, edge ? y - 0.06 : y + lift, z, us[k], d[i] / repeat];
+        const ys = onStructure ? own : surfaceAt(x, z, own);
+        return [x, edge ? ys - 0.06 : ys + lift, z, us[k], d[i] / repeat];
       });
       const o2 = half + SHOULDER + 0.15;
       sides.push([px + nx * o2, pz + nz * o2, px - nx * o2, pz - nz * o2, y]);

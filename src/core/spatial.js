@@ -71,6 +71,30 @@ export class SegmentIndex {
     return best;
   }
 
+  /** Call fn(dist, seg, t) for every segment within `radius` of (x, z). */
+  forEach(x, z, radius, fn) {
+    const c = this.cell;
+    const seen = this._seen2 || (this._seen2 = new Set());
+    seen.clear();
+    for (let cz = Math.floor((z - radius) / c); cz <= Math.floor((z + radius) / c); cz++) {
+      for (let cx = Math.floor((x - radius) / c); cx <= Math.floor((x + radius) / c); cx++) {
+        const list = this.cells.get(this.key(cx, cz));
+        if (!list) continue;
+        for (const id of list) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const s = this.segs[id];
+          const dx = s.x2 - s.x1, dz = s.z2 - s.z1;
+          const l2 = dx * dx + dz * dz;
+          let t = l2 > 0 ? ((x - s.x1) * dx + (z - s.z1) * dz) / l2 : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const d = Math.hypot(s.x1 + t * dx - x, s.z1 + t * dz - z);
+          if (d <= radius) fn(d, s, t);
+        }
+      }
+    }
+  }
+
   nearestDist(x, z, radius) {
     const b = this.best(x, z, radius);
     return b ? b.dist : Infinity;
