@@ -72,3 +72,54 @@ export class FlatDem {
     return 0;
   }
 }
+
+/**
+ * High-resolution rasters on top of a base DEM. Each raster: {south, west, north, east,
+ * w, h, data (row 0 = north), nodata}. Points not covered (or with no data) use the base.
+ */
+export class LayeredDem {
+  constructor(base, rasters) {
+    this.base = base;
+    this.rasters = rasters;
+    this.fine = rasters.length > 0;
+    this.index = new Map();
+    // Register each raster under every z14 tile it overlaps.
+    for (const r of rasters) {
+      const x0 = Math.floor(lonToTileX(r.west, 14)), x1 = Math.floor(lonToTileX(r.east, 14));
+      const y0 = Math.floor(latToTileY(r.north, 14)), y1 = Math.floor(latToTileY(r.south, 14));
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const k = x + '/' + y;
+        if (!this.index.has(k)) this.index.set(k, []);
+        this.index.get(k).push(r);
+      }
+    }
+  }
+
+  key(lat, lon) {
+    return Math.floor(lonToTileX(lon, 14)) + '/' + Math.floor(latToTileY(lat, 14));
+  }
+
+  sample(r, lat, lon) {
+    if (lat < r.south || lat > r.north || lon < r.west || lon > r.east) return null;
+    const fx = ((lon - r.west) / (r.east - r.west)) * r.w - 0.5;
+    const fy = ((r.north - lat) / (r.north - r.south)) * r.h - 0.5;
+    const x0 = Math.max(0, Math.min(r.w - 2, Math.floor(fx))), y0 = Math.max(0, Math.min(r.h - 2, Math.floor(fy)));
+    const tx = Math.max(0, Math.min(1, fx - x0)), ty = Math.max(0, Math.min(1, fy - y0));
+    const d = r.data, w = r.w;
+    const a = d[y0 * w + x0], b = d[y0 * w + x0 + 1], c = d[(y0 + 1) * w + x0], e = d[(y0 + 1) * w + x0 + 1];
+    const bad = (v) => !(v > -1000 && v < 9000) || v === r.nodata;
+    if (bad(a) || bad(b) || bad(c) || bad(e)) return null;
+    return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + e * tx) * ty;
+  }
+
+  heightAt(lat, lon) {
+    const list = this.index.get(this.key(lat, lon));
+    if (list) {
+      for (const r of list) {
+        const v = this.sample(r, lat, lon);
+        if (v !== null) return v;
+      }
+    }
+    return this.base.heightAt(lat, lon);
+  }
+}

@@ -430,6 +430,59 @@ function treeConifer() {
   return c;
 }
 
+// ---- Roadside ----------------------------------------------------------------------
+
+function sidewalkTex() {
+  // 2 m x 2 m of 40 cm paving slabs.
+  const c = canvas(512, 512), ctx = c.getContext('2d');
+  noisy(ctx, 512, 512, [176, 172, 164], 14, 71, 2);
+  const rand = rng(72);
+  for (let y = 0; y < 512; y += 102.4) {
+    for (let x = 0; x < 512; x += 102.4) {
+      const k = 0.92 + rand() * 0.14;
+      ctx.fillStyle = `rgba(${176 * k},${172 * k},${164 * k},0.55)`;
+      ctx.fillRect(x + 3, y + 3, 96, 96);
+    }
+  }
+  ctx.fillStyle = 'rgba(70,68,64,0.55)';
+  for (let k = 0; k <= 512; k += 102.4) {
+    ctx.fillRect(k - 1.5, 0, 3, 512);
+    ctx.fillRect(0, k - 1.5, 512, 3);
+  }
+  return c;
+}
+
+function kerbTex() {
+  const c = canvas(256, 256), ctx = c.getContext('2d');
+  noisy(ctx, 256, 256, [196, 194, 188], 16, 73, 2);
+  ctx.fillStyle = 'rgba(60,60,60,0.5)';
+  for (let x = 0; x < 256; x += 128) ctx.fillRect(x, 0, 3, 256); // joints every 1 m
+  return c;
+}
+
+function guardrailTex() {
+  // W-beam: v runs across the beam height, u along 4 m.
+  const c = canvas(512, 128), ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 128);
+  for (const [t, v] of [[0, 150], [0.18, 215], [0.32, 120], [0.5, 205], [0.68, 120], [0.82, 215], [1, 150]]) g.addColorStop(t, `rgb(${v},${v + 3},${v + 6})`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 128);
+  const rand = rng(74);
+  for (let i = 0; i < 900; i++) {
+    ctx.fillStyle = `rgba(${90 + rand() * 60},${80 + rand() * 50},70,0.15)`;
+    ctx.fillRect(rand() * 512, rand() * 128, 2 + rand() * 6, 1 + rand() * 2);
+  }
+  ctx.fillStyle = 'rgba(40,40,44,0.8)'; // bolts at the splice every 4 m
+  for (const y of [40, 88]) for (const x of [6, 18]) ctx.fillRect(x, y, 5, 5);
+  return c;
+}
+
+function lampTex() {
+  const c = canvas(64, 64), ctx = c.getContext('2d');
+  noisy(ctx, 64, 64, [72, 76, 80], 10, 75, 1);
+  return c;
+}
+
 let cache = null;
 
 /** Canvases keyed by material name. */
@@ -459,6 +512,10 @@ export function materialCanvases() {
     fac_stone: facadeStone(),
     gnd_shop: groundShop(),
     gnd_res: groundRes(),
+    sidewalk: sidewalkTex(),
+    kerb: kerbTex(),
+    guardrail: guardrailTex(),
+    lamp: lampTex(),
     tree_broad: treeBroad(),
     tree_conifer: treeConifer(),
   };

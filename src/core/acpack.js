@@ -45,6 +45,10 @@ export const MATERIALS = {
   fac_stone: { texture: 'rd_fac_stone.dds', properties: shading(0.42, 0.45, 0.03, 6) },
   gnd_shop: { texture: 'rd_gnd_shop.dds', properties: shading(0.42, 0.45, 0.12, 20) },
   gnd_res: { texture: 'rd_gnd_res.dds', properties: shading(0.42, 0.45, 0.05, 8) },
+  sidewalk: { texture: 'rd_sidewalk.dds', properties: shading(0.42, 0.45, 0.04, 6) },
+  kerb: { texture: 'rd_kerb.dds', properties: shading(0.42, 0.45, 0.04, 6) },
+  guardrail: { texture: 'rd_guardrail.dds', properties: shading(0.4, 0.45, 0.35, 24) },
+  lamp: { texture: 'rd_lamp.dds', properties: shading(0.35, 0.4, 0.3, 20) },
   tree_broad: { texture: 'rd_tree_broad.dds', shader: 'ksPerPixelAT', alphaTested: true, properties: shading(0.5, 0.35, 0, 1) },
   tree_conifer: { texture: 'rd_tree_conifer.dds', shader: 'ksPerPixelAT', alphaTested: true, properties: shading(0.5, 0.35, 0, 1) },
   tree: { texture: 'rd_tree.dds', shader: 'ksPerPixelAT', alphaTested: true, properties: shading(0.5, 0.35, 0, 1) },
@@ -72,6 +76,38 @@ export function slugify(name) {
     .replace(/^_+|_+$/g, '')
     .slice(0, 40);
   return 'rd_' + (s || 'track');
+}
+
+/**
+ * Custom Shaders Patch track config (extension/ext_config.ini). Without CSP the game
+ * ignores it. Grass FX grows 3D grass on the terrain; on aerial photos only where the
+ * photo is green, so fields get grass and car parks don't.
+ */
+export function cspConfig(materialNames) {
+  const terrain = materialNames.filter((n) => n === 'rd_grass' || n.startsWith('rd_photo_'));
+  const roads = materialNames.filter((n) => /^rd_(asphalt|dirt|sidewalk|kerb|concrete)/.test(n));
+  const photo = terrain.some((n) => n.startsWith('rd_photo_'));
+  if (!terrain.length) return null;
+  return `; RealDrive: settings for Custom Shaders Patch (ignored without CSP)
+[ABOUT]
+AUTHOR = RealDrive
+VERSION = 1.0
+
+[GRASS_FX]
+GRASS_MATERIALS = ${terrain.join(', ')}
+OCCLUDING_MATERIALS = ${roads.join(', ')}
+${photo ? `; aerial photo: grass only where the picture is green
+MASK_MAIN_THRESHOLD = 0.5
+MASK_MIN_LUMINANCE = 0.02
+MASK_MAX_LUMINANCE = 0.6` : `; plain grass texture: grass everywhere on it
+MASK_MAIN_THRESHOLD = -1
+MASK_MIN_LUMINANCE = -1
+MASK_MAX_LUMINANCE = 1`}
+SHAPE_SIZE = 1.0
+SHAPE_TIDY = 0.0
+SHAPE_CUT = 0.2
+SHAPE_WIDTH = 1.0
+`;
 }
 
 function surfacesIni() {
@@ -195,7 +231,7 @@ export function packageTrack(track, meta, assets) {
     description:
       meta.description ||
       `Real-world roads generated with RealDrive from OpenStreetMap data (© OpenStreetMap contributors) and open elevation data.` +
-        (meta.imageryCredit ? ` Aerial imagery: ${meta.imageryCredit}.` : ''),
+        (meta.credits?.length ? ' ' + meta.credits.join('. ') + '.' : meta.imageryCredit ? ` Aerial imagery: ${meta.imageryCredit}.` : ''),
     tags: ['realdrive', 'openstreetmap', track.stats.mainKm ? 'point to point' : 'open world', 'real road'],
     geotags: [track.center[0].toFixed(5), track.center[1].toFixed(5)],
     country: meta.country || '',
@@ -214,15 +250,17 @@ export function packageTrack(track, meta, assets) {
     [base + 'data/surfaces.ini']: surfacesIni(),
     [base + 'data/map.ini']: mapIni(layout),
     [base + 'ui/ui_track.json']: JSON.stringify(ui, null, 2),
-    'README_REALDRIVE.txt': readme(id, meta.name, meta.imageryCredit),
+    'README_REALDRIVE.txt': readme(id, meta.name, meta.credits?.length ? meta.credits : meta.imageryCredit ? [`Aerial imagery: ${meta.imageryCredit}`] : []),
   };
+  const csp = cspConfig(scene.materials.map((m) => m.name));
+  if (csp) files[base + 'extension/ext_config.ini'] = csp;
   if (assets.map) files[base + 'map.png'] = assets.map;
   if (assets.preview) files[base + 'ui/preview.png'] = assets.preview;
   if (assets.outline) files[base + 'ui/outline.png'] = assets.outline;
   return { id, files, kn5Size: kn5.length, layout };
 }
 
-function readme(id, name, imageryCredit) {
+function readme(id, name, credits = []) {
   return `RealDrive - ${name || id}
 =============================================
 
@@ -236,7 +274,7 @@ Install (pick one):
 Then pick the track "${name || id}" in Practice mode.
 
 Map data (c) OpenStreetMap contributors, ODbL. Elevation: Terrain Tiles
-(Mapzen / AWS Open Data; sources include SRTM, NED, ETOPO1 and others).${imageryCredit ? `\nAerial imagery: ${imageryCredit}.` : ''}
+(Mapzen / AWS Open Data; sources include SRTM, NED, ETOPO1 and others).${credits.map((c) => `\n${c}.`).join('')}
 Made with RealDrive - free and open source: https://github.com/eric-2812/Realdrive
 `;
 }

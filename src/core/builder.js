@@ -11,6 +11,7 @@ import { MeshSet } from './mesh.js';
 import { SegmentIndex, pointInPolygon } from './spatial.js';
 import { buildTerrain } from './terrain.js';
 import { addBuilding } from './buildings.js';
+import { addGuardrails, addLamps, addSidewalks, railAlong } from './roadside.js';
 
 import { CHUNK } from './constants.js';
 export { CHUNK };
@@ -331,9 +332,11 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     return dem.heightAt(la, lo) - h0;
   };
   // Smoothed ground used for road surfaces: removes DEM noise so roads are drivable.
+  // With LiDAR data (dem.fine) the ground is trustworthy, so roads follow it more closely.
+  const sr = dem.fine ? 0.5 : 1;
   const STENCIL = [[0, 0, 2]];
-  for (let i = 0; i < 6; i++) STENCIL.push([6 * Math.cos((i * Math.PI) / 3), 6 * Math.sin((i * Math.PI) / 3), 1]);
-  for (let i = 0; i < 8; i++) STENCIL.push([14 * Math.cos((i * Math.PI) / 4 + 0.39), 14 * Math.sin((i * Math.PI) / 4 + 0.39), 0.6]);
+  for (let i = 0; i < 6; i++) STENCIL.push([6 * sr * Math.cos((i * Math.PI) / 3), 6 * sr * Math.sin((i * Math.PI) / 3), 1]);
+  for (let i = 0; i < 8; i++) STENCIL.push([14 * sr * Math.cos((i * Math.PI) / 4 + 0.39), 14 * sr * Math.sin((i * Math.PI) / 4 + 0.39), 0.6]);
   const STW = STENCIL.reduce((s, p) => s + p[2], 0);
   const smooth = (x, z) => {
     let h = 0;
@@ -414,11 +417,36 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
           if (near / run.length > 0.5) continue;
         }
         const kinds = new Uint8Array(run.length).fill(kind);
-        roads.push({ pts: run, h: profile(run, kinds, smooth, false), kinds, ...style, id: way.id });
+        roads.push({ pts: run, h: profile(run, kinds, smooth, false), kinds, ...style, id: way.id, tags: way.tags });
       }
     }
   }
   if (!roads.length) throw new Error('There are no roads in the selection.');
+  // Towns: roads with buildings along them get pavements (unless OSM says there are none).
+  const bcells = new Set();
+  for (const b of osm.buildings) {
+    const [x, z] = proj.toXZ(b.pts[0][0], b.pts[0][1]);
+    bcells.add(Math.floor(x / 25) + ',' + Math.floor(z / 25));
+  }
+  const nearBuildings = (x, z) => {
+    const cx = Math.floor(x / 25), cz = Math.floor(z / 25);
+    for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) if (bcells.has(cx + dx + ',' + (cz + dz))) return true;
+    return false;
+  };
+  roads.forEach((r, ri) => {
+    r.rid = ri;
+    r.sw = [];
+    r.swW = 0;
+    if (r.mat === 'dirt' || r.level < 1 || r.level === 4 || !bcells.size) return;
+    const tag = r.tags?.sidewalk;
+    if (/^(no|none|separate)$/.test(tag || '')) return;
+    const urban = r.pts.filter(([x, z], i) => i % 3 === 0 && nearBuildings(x, z)).length / Math.ceil(r.pts.length / 3);
+    if (urban < 0.4 && !/^(both|left|right|yes)$/.test(tag || '')) return;
+    // +1 is the right-hand side of the way's direction, -1 the left.
+    r.sw = tag === 'left' ? [-1] : tag === 'right' ? [1] : [1, -1];
+    const w = parseFloat(r.tags?.['sidewalk:width']);
+    r.swW = w >= 1 && w <= 6 ? w : 1.8;
+  });
   // Road edges, used to shape the terrain around roads. Main-road segments that sit
   // well above or below the natural ground also go in `deepIdx`, searched further out,
   // so cuttings and embankments get gentle slopes.
@@ -427,18 +455,29 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
   const tunnelIdx = new SegmentIndex(16);
   let maxHalf = 0;
   for (const r of roads) {
-    const halfW = r.width / 2 + SHOULDER;
+    const carriage = r.width / 2 + SHOULDER;
+    const halfW = carriage + r.swW; // ground is flattened under the pavement too
     maxHalf = Math.max(maxHalf, halfW);
     for (let i = 1; i < r.pts.length; i++) {
       const [x1, z1] = r.pts[i - 1], [x2, z2] = r.pts[i];
       const kind = r.kinds[i - 1] && r.kinds[i] ? r.kinds[i] : 0;
-      const data = { halfW, h1: r.h[i - 1], h2: r.h[i], kind };
+      const data = { halfW, carriage, rid: r.rid, h1: r.h[i - 1], h2: r.h[i], kind };
       roadIdx.add(x1, z1, x2, z2, data);
       if (r.main && (kind || Math.abs(smooth((x1 + x2) / 2, (z1 + z2) / 2) - (r.h[i - 1] + r.h[i]) / 2) > 1.5)) deepIdx.add(x1, z1, x2, z2, data);
       if (kind === 2) tunnelIdx.add(x1, z1, x2, z2, data);
     }
   }
   const edgeScore = (d, s) => d - s.data.halfW;
+  /** Distance from the edge of the nearest carriageway (pavements not included). */
+  const carriageDist = (x, z, radius = 4) => {
+    const hit = roadIdx.best(x, z, radius + maxHalf, (d, s) => d - s.data.carriage);
+    return hit ? hit.score : Infinity;
+  };
+  /** True if (x, z) is on the carriageway of a road other than `rid`. */
+  const onOtherRoad = (rid) => (x, z) => {
+    const hit = roadIdx.best(x, z, maxHalf + 1, (d, s) => (s.data.rid === rid ? Infinity : d - s.data.carriage));
+    return !!hit && hit.score < 0.4;
+  };
   /** Distance from the edge of the nearest road (negative = on the road). */
   const edgeDist = (x, z, radius = BLEND) => {
     const hit = roadIdx.best(x, z, radius + maxHalf, edgeScore);
@@ -508,7 +547,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       if (outer.length < 3) continue;
       if (!outer.every(([x, z]) => keep(x, z))) continue;
       // Footprints often touch the pavement; skip only those that reach well into a road.
-      if (outer.some(([x, z]) => edgeDist(x, z, 2) < -1)) continue;
+      if (outer.some(([x, z]) => carriageDist(x, z, 2) < -0.5)) continue;
       const holes = (bld.holes || []).map((h) => dedupe(h.map(([la, lo]) => proj.toXZ(la, lo)), 0.2));
       placed.push({ outer, holes, tags: bld.tags || {}, id: bld.id });
       for (const ring of [outer, ...holes]) bldIdx.addPolyline([...ring, ring[0]], null);
@@ -537,6 +576,24 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
   // --- Road ribbons, tunnel tubes and bridge railings ------------------------------
   onProgress('ribbons');
   let roadLength = 0;
+  const furniture = { sidewalks: 0, lamps: 0, railM: 0 };
+  const lampBudget = { left: o.maxLamps ?? 8000 };
+  // Guardrails mapped in OSM: placed at road level when they run beside a road.
+  const osmRailIdx = new SegmentIndex(16);
+  for (const w of osm.barriers || []) {
+    let pts = dedupe(w.pts.map(([la, lo]) => proj.toXZ(la, lo)));
+    if (pts.length < 2 || !pts.every(([x, z]) => inRegion(x, z))) continue;
+    pts = densify(pts, 2);
+    osmRailIdx.addPolyline(pts, null);
+    const cum = cumulative(pts);
+    const rail = pts.map(([x, z], i) => {
+      const hit = roadIdx.best(x, z, maxHalf + 4, (dd, sg) => dd - sg.data.carriage);
+      const y = hit && hit.score < 4 ? hit.seg.data.h1 + (hit.seg.data.h2 - hit.seg.data.h1) * hit.t : heightAt(x, z) + 0.1;
+      return [x, y, z, cum[i]];
+    });
+    if (o.roadside !== false) furniture.railM += railAlong(rail, meshes, chunkOf);
+  }
+  const nearOsmRail = (x, z) => osmRailIdx.segs.length > 0 && osmRailIdx.nearestDist(x, z, 3) < 3;
   roads.forEach((r, ri) => {
     const pts = r.pts;
     const d = cumulative(pts);
@@ -550,6 +607,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     let prev = null; // indices of the previous cross-section in the current builder
     let prevSection = null;
     const sides = []; // per point: [left x, z, right x, z, y]
+    const frames = [];
     for (let i = 0; i < pts.length; i++) {
       const a = pts[Math.max(0, i - 1)], c = pts[Math.min(pts.length - 1, i + 1)];
       let tx = c[0] - a[0], tz = c[1] - a[1];
@@ -558,6 +616,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       const nx = -tz, nz = tx;
       const [px, pz] = pts[i];
       const y = r.h[i];
+      frames.push({ x: px, z: pz, nx, nz, y, d: d[i], kind: r.kinds[i] });
       const section = offs.map((off, k) => {
         const x = px + nx * off, z = pz + nz * off;
         const edge = k === 0 || k === 3;
@@ -611,6 +670,15 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
         wallQuad(wb, l1x, l1z, l2x, l2z, y1 - 0.4, y2 - 0.4, 1.3, v1, v2);
         wallQuad(wb, r1x, r1z, r2x, r2z, y1 - 0.4, y2 - 0.4, 1.3, v1, v2);
       }
+    }
+    // Pavements and lamps in towns; guardrails on rural roads above a drop.
+    if (o.roadside === false) return;
+    const other = onOtherRoad(r.rid);
+    if (r.sw.length) {
+      furniture.sidewalks += addSidewalks({ frames, sides: r.sw, inner: half + SHOULDER, width: r.swW, meshes, chunkOf, onOtherRoad: other });
+      if (r.level >= 1) furniture.lamps += addLamps({ frames, side: r.sw[0], offset: half + SHOULDER + r.swW - 0.4, meshes, chunkOf, budget: lampBudget });
+    } else if (r.mat !== 'dirt' && (r.main || r.level >= 2)) {
+      furniture.railM += addGuardrails({ frames, offset: half + SHOULDER - 0.05, ground: raw, meshes, chunkOf, onOtherRoad: other, skip: nearOsmRail });
     }
   });
 
@@ -675,7 +743,7 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       const [x, z] = spots[si];
       if (treeCount >= o.maxTrees) break;
       if (bldIdx.segs.length && bldIdx.nearestDist(x, z, 2) < 2) continue;
-      if (!keep(x, z) || edgeDist(x, z, 4) < 2.5) continue;
+      if (!keep(x, z) || carriageDist(x, z, 4) < 1.5) continue;
       treeCount++;
       const r = hash(Math.floor(x * 7) * 31 + Math.floor(z * 7));
       const isConifer = si >= singles && conifer[si - singles] === 1;
@@ -720,6 +788,9 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       roadKm: roadLength / 1000,
       mainKm: mainLine ? cumulative(mainLine).at(-1) / 1000 : 0,
       buildings: buildingCount,
+      sidewalks: furniture.sidewalks,
+      lamps: furniture.lamps,
+      guardrailKm: furniture.railM / 1000,
       tunnels: mainLine ? countRuns(roads[0].kinds, 2) : 0,
       bridges: roads.reduce((n, r) => n + (r.main ? countRuns(r.kinds, 1) : 0), 0),
       trees: treeCount,

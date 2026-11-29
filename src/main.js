@@ -3,6 +3,8 @@ import { MapEditor } from './ui/map.js';
 import { applyI18n, getLang, setLang, t } from './ui/i18n.js';
 import { fetchOsm } from './data/overpass.js';
 import { fetchElevation } from './data/terrain.js';
+import { fetchHires, hiresForCountry } from './data/hires.js';
+import { CATASTRO_CREDIT, fetchCatastroGaps } from './data/catastro.js';
 import { reverseGeocode, searchPlace } from './data/geocode.js';
 import { importFile } from './data/fileimport.js';
 import { SOURCES, photoSize, photoZoom, sourceForCountry } from './data/imagery.js';
@@ -236,6 +238,10 @@ async function build() {
     const route = sel.route || null;
     const corridor = +ui.corridor.value;
     const dataSel = route ? { route, corridor } : { box: sel.box };
+    // The country decides the elevation and aerial photo sources (open national data where there is some).
+    const mid = route ? route[Math.floor(route.length / 2)] : [(sel.box.south + sel.box.north) / 2, (sel.box.west + sel.box.east) / 2];
+    const wherePromise = reverseGeocode(mid[0], mid[1]);
+    const credits = [];
     // Roads are always fetched: even a lone road needs them to find its bridges and tunnels.
     const li = log(t('stOsm'));
     let retryLi = null;
@@ -253,19 +259,46 @@ async function build() {
     li.textContent = t('stOsmDone', osm.roads.length, osm.buildings.length);
     // An area with no streets can't become a track: stop before downloading the terrain.
     if (!route && !osm.roads.length) throw new Error('There are no roads in the selection.');
+    // Spain: fill the places where OSM has no buildings with the official Cadastre.
+    if (ui.buildings.checked && (await wherePromise).code === 'es') {
+      const cli = log(t('stCatastro', 0, '…'));
+      try {
+        const cat = await fetchCatastroGaps(dataSel, osm.buildings, { signal, onProgress: (d, n) => (cli.textContent = t('stCatastro', d, n)) });
+        osm.buildings.push(...cat.buildings);
+        if (cat.buildings.length) credits.push(CATASTRO_CREDIT);
+        cli.textContent = t('stCatastroDone', cat.buildings.length);
+      } catch (err) {
+        if (err.name === 'AbortError' || signal.aborted) throw err;
+        cli.textContent = t('stCatastroDone', 0);
+      }
+    }
     let elevation = null;
     const transfer = [];
     if (ui.elevation.checked) {
       const li = log(t('stDem', 0, '…'));
       elevation = await fetchElevation(dataSel, { signal, onProgress: (d, n) => (li.textContent = t('stDem', d, n)) });
       for (const tile of elevation.tiles) transfer.push(tile.heights.buffer);
+      // LiDAR elevation where the country publishes it (Spain, France, USA).
+      const country = hiresForCountry((await wherePromise).code);
+      if (country) {
+        const hli = log(t('stHires', '', 0, '…'));
+        try {
+          const hires = await fetchHires(dataSel, country, { signal, onProgress: (d, n) => (hli.textContent = t('stHires', '', d, n)) });
+          if (hires.rasters.length) {
+            elevation.hires = hires.rasters;
+            for (const r of hires.rasters) transfer.push(r.data.buffer);
+            credits.push(hires.credit);
+            hli.textContent = t('stHiresDone', hires.name, hires.res);
+          } else hli.textContent = t('hiresFailed');
+        } catch (err) {
+          if (err.name === 'AbortError' || signal.aborted) throw err;
+          hli.textContent = t('hiresFailed');
+        }
+      }
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     const toolsPromise = loadBuildTools();
     const stageLi = log('');
-    // Country decides the aerial photo source (open national imagery where there is one).
-    const mid = route ? route[Math.floor(route.length / 2)] : [(sel.box.south + sel.box.north) / 2, (sel.box.west + sel.box.east) / 2];
-    const wherePromise = reverseGeocode(mid[0], mid[1]);
     const usePhoto = ui.photo.checked && typeof OffscreenCanvas !== 'undefined';
     const opts = {
       photo: usePhoto,
@@ -279,7 +312,10 @@ async function build() {
     const buildPayload = { route, box: sel.box || null, osm, elevation, opts };
     const onStage = (stage) => (stageLi.textContent = t('stBuild')[stage] || stage);
     // The elevation tiles are transferred to the worker; keep a copy in case we rebuild without photos.
-    const elevationCopy = usePhoto && elevation ? { zoom: elevation.zoom, tiles: elevation.tiles.map((x) => ({ ...x, heights: x.heights.slice() })) } : null;
+    const elevationCopy =
+      usePhoto && elevation
+        ? { zoom: elevation.zoom, tiles: elevation.tiles.map((x) => ({ ...x, heights: x.heights.slice() })), hires: elevation.hires?.map((r) => ({ ...r, data: r.data.slice() })) }
+        : null;
     let track = await runWorker(buildPayload, transfer, onStage);
     const where = await wherePromise;
     let previews = {};
@@ -299,6 +335,7 @@ async function build() {
         track.photoTextures = photos.textures;
         previews = photos.previews;
         imageryCredit = src.credit;
+        credits.push(src.credit);
         if (photos.missing) log(t('photoMissing', photos.missing));
         if (src.personalOnly) log(t('photoPersonal'));
       } catch (err) {
@@ -307,7 +344,7 @@ async function build() {
         photoLi.textContent = t('photoFailed');
         buildPayload.opts = { ...opts, photo: false };
         buildPayload.elevation = elevationCopy;
-        track = await runWorker(buildPayload, elevationCopy ? elevationCopy.tiles.map((x) => x.heights.buffer) : [], onStage);
+        track = await runWorker(buildPayload, elevationCopy ? [...elevationCopy.tiles.map((x) => x.heights.buffer), ...(elevationCopy.hires || []).map((r) => r.data.buffer)] : [], onStage);
       }
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -324,7 +361,7 @@ async function build() {
     const packLi = log(t('stPack'));
     const name = ui.name.value.trim() || placeName || ui.name.placeholder || 'RealDrive';
     const [preview, outline, map] = await Promise.all([viewer.snapshot(), tools.outlineImage(track), tools.mapImage(track)]);
-    const pkg = tools.packageTrack(track, { name, country: where.country, city: where.city, imageryCredit }, {
+    const pkg = tools.packageTrack(track, { name, country: where.country, city: where.city, credits }, {
       textures: { ...tools.materialTextures(), ...(track.photoTextures || {}) },
       preview,
       outline,

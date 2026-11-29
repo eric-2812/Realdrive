@@ -35,9 +35,13 @@ Después búscalo en modo Práctica.
 | | |
 |---|---|
 | Foto aérea real | El suelo y los tejados llevan la ortofoto real de la zona (hasta 25 cm por píxel), comprimida en DXT1. Se usa la mejor fuente abierta del país: PNOA (España, CC BY 4.0), IGN (Francia, Licence Ouverte), USGS NAIP (EE. UU., dominio público); en el resto del mundo, Esri World Imagery (solo uso personal). |
+| Relieve LIDAR | En España, Francia y EE. UU. se usa el relieve oficial de alta resolución: IGN MDT05 (5 m), IGN RGE ALTI (1–2 m) y USGS 3DEP (1–3 m). En el resto, Terrain Tiles. En el Garraf, Terrain Tiles se desviaba de media 6 m (hasta 27 m). |
 | Terreno | Malla adaptativa: fina (~1,5 m) junto a carreteras y edificios y gruesa en el resto, sin grietas. El terreno nunca queda por encima del asfalto. Relieve real (Terrain Tiles de AWS: SRTM, NED y otros), aplanada bajo las carreteras y con taludes suaves a los lados. Superficie física `GRASS`. |
 | Carreteras | Asfalto con líneas o sin ellas según el tipo de vía, caminos de tierra (`DIRT`), anchos según `width`/`lanes` de OSM. |
 | Túneles y puentes | Detectados con las etiquetas `tunnel`/`bridge` de OSM: el túnel va recto bajo la montaña, con paredes y techo; los puentes llevan barandillas. |
+| Edificios del Catastro | En España, donde OpenStreetMap no tiene edificios se completan con el Catastro (INSPIRE): huella oficial y número real de plantas de cada parte del edificio. |
+| Calles | Aceras con bordillo en calles urbanas (cortadas en los cruces, respetando `sidewalk` de OSM) y farolas. Quitamiedos de acero donde el terreno cae junto a la carretera y donde OSM los tiene (`barrier=guard_rail`). |
+| Custom Shaders Patch | `extension/ext_config.ini` con hierba 3D (Grass FX) que crece solo donde la foto aérea es verde. Sin CSP se ignora. |
 | Edificios | Huellas reales de OSM (también multipolígonos con patios), altura por `height`/`building:levels` o por tipo. Fachadas por tipo (viviendas con contraventanas o balcones, ladrillo, oficinas acristaladas, naves, piedra, casas), planta baja con escaparates o portales, ventanas enteras en cada pared, tejados a dos aguas, a cuatro aguas o piramidales (según `roof:shape`) y apoyados en el terreno. Paredes con colisión. |
 | Árboles | Árboles sueltos de OSM y bosques (`landuse=forest`, `natural=wood`), coníferas o frondosas según `leaf_type`, apoyados en la malla del terreno. |
 | Salida | Parrilla y boxes (`AC_START_n`, `AC_PIT_n`), vuelta rápida y línea de tiempo. |
@@ -78,6 +82,8 @@ Estructura:
 - Relieve: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) en AWS Open Data.
 - Foto aérea: PNOA © IGN España (CC BY 4.0), © IGN France (Licence Ouverte Etalab 2.0), USGS The National Map (dominio público) y, fuera de esos países, Esri World Imagery (© Esri, Maxar, Earthstar Geographics; solo uso personal: no compartas en público circuitos hechos con ella). Puedes desactivar la foto aérea en el paso 3.
 - Google Street View no se usa: no es gratuito y sus condiciones no permiten usar sus imágenes en otros juegos.
+- Relieve de alta resolución: MDT05 © IGN España (CC BY 4.0), RGE ALTI® © IGN France (Licence Ouverte), USGS 3DEP (dominio público).
+- Edificios en España: Dirección General del Catastro (INSPIRE).
 - Rutas: [OSRM](https://project-osrm.org/) (servidor de demostración). Búsqueda: [Nominatim](https://nominatim.org/).
 - Las texturas se dibujan por código; no hay imágenes de terceros.
 

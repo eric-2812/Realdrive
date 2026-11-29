@@ -150,8 +150,13 @@ export class Viewer {
       const hit = ray.intersectObjects(this.group.children, false)[0];
       return new THREE.Vector3(x, (hit ? hit.point.y : 0) + 1.6, z);
     });
-    const curve = new THREE.CatmullRomCurve3(pts);
-    this.tour = { curve, length: curve.getLength(), start: performance.now() };
+    // Coincident points make the spline produce NaN: keep points at least 1 m apart.
+    const clean = pts.filter((p, i) => i === 0 || p.distanceTo(pts[i - 1]) > 1);
+    if (clean.length < 2) return;
+    const curve = new THREE.CatmullRomCurve3(clean);
+    const length = curve.getLength();
+    if (!(length > 1)) return;
+    this.tour = { curve, length, start: performance.now() };
   }
 
   stopTour() {
@@ -161,7 +166,8 @@ export class Viewer {
   stepTour(now) {
     const { curve, length, start } = this.tour;
     const speed = 22; // m/s (about 80 km/h)
-    const u = ((now - start) / 1000) * speed / length;
+    // The frame timestamp can be a little older than the click: never go below zero.
+    const u = Math.max(0, ((performance.now() - start) / 1000) * speed / length);
     if (u >= 1) {
       this.stopTour();
       this.frame();

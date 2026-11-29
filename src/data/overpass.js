@@ -45,6 +45,7 @@ export function buildQuery({ box, route, corridor }, { roads = true, buildings =
   if (buildings) {
     parts.push(`way["building"]${f};`);
     parts.push(`relation["building"]["type"="multipolygon"]${f};`);
+    parts.push(`way["barrier"="guard_rail"]${f};`);
   }
   if (trees) {
     parts.push(`way["landuse"="forest"]${f};`);
@@ -89,7 +90,7 @@ function inRing([la, lo], ring) {
 }
 
 export function parseOverpass(json) {
-  const out = { roads: [], buildings: [], forests: [], trees: [] };
+  const out = { roads: [], buildings: [], forests: [], trees: [], barriers: [] };
   for (const el of json.elements || []) {
     const tags = el.tags || {};
     if (el.type === 'relation') {
@@ -111,6 +112,7 @@ export function parseOverpass(json) {
     const pts = el.geometry.filter(Boolean).map((g) => [g.lat, g.lon]);
     if (pts.length < 2) continue;
     if (tags.highway) out.roads.push({ id: el.id, tags, pts });
+    else if (tags.barrier === 'guard_rail') out.barriers.push({ id: el.id, tags, pts });
     else if (tags.building) out.buildings.push({ id: el.id, tags, pts });
     else if (tags.landuse === 'forest' || tags.natural === 'wood') out.forests.push({ id: el.id, tags, pts });
   }
@@ -182,7 +184,7 @@ export async function runQuery(query, { signal, onRetry = () => {}, fetchImpl = 
 }
 
 function merge(into, part, seen) {
-  for (const key of ['roads', 'buildings', 'forests']) {
+  for (const key of ['roads', 'buildings', 'forests', 'barriers']) {
     for (const it of part[key]) {
       const id = key + it.id;
       if (seen.has(id)) continue;
@@ -204,7 +206,7 @@ function merge(into, part, seen) {
  */
 export async function fetchOsm(selection, features, { signal, onStatus = () => {}, run = runQuery } = {}) {
   const pieces = splitSelection(selection);
-  const out = { roads: [], buildings: [], forests: [], trees: [] };
+  const out = { roads: [], buildings: [], forests: [], trees: [], barriers: [] };
   const seen = new Set();
   const onRetry = (n, host) => onStatus({ retry: n, host });
   // Two requests at a time: public Overpass servers allow two slots per user.

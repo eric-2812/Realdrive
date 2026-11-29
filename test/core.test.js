@@ -262,6 +262,11 @@ test('photo mode gives each terrain chunk (and roofs) its own photo texture', ()
   const model = readKn5(pkg.files['content/tracks/rd_photo/rd_photo.kn5']);
   assert.ok(model.textures.some((x) => x.name.startsWith('rd_photo_')));
   assert.match(pkg.files['README_REALDRIVE.txt'], /Test imagery/);
+  const csp = pkg.files['content/tracks/rd_photo/extension/ext_config.ini'];
+  assert.match(csp, /\[GRASS_FX\]/);
+  assert.match(csp, /GRASS_MATERIALS = rd_photo_/);
+  assert.match(csp, /MASK_MAIN_THRESHOLD = 0.5/);
+  assert.doesNotMatch(csp.split('OCCLUDING_MATERIALS')[1].split('\n')[0], /photo/);
 });
 
 // Height of the terrain mesh under (x, z), searching triangles through a grid bucket.
@@ -387,4 +392,82 @@ test('OSM download: split into pieces, retries busy servers, survives missing ex
   const out = await fetchOsm({ box: { south: 0, west: 0, north: 0.01, east: 0.01 } }, { buildings: true, trees: true }, { run, onStatus: (s) => statuses.push(s) });
   assert.equal(out.roads.length, 1);
   assert.ok(statuses.some((s) => s.extrasFailed));
+});
+
+test('high-resolution elevation: ArcGrid parsing and layered DEM fallback', async () => {
+  const { parseArcGrid } = await import('../src/data/hires.js');
+  const { LayeredDem } = await import('../src/core/dem.js');
+  const text = '--wcs\nContent-Type: application/asc\n\nncols 3\nnrows 2\nxllcorner 1.0\nyllcorner 41.0\ncellsize 0.01\nNODATA_value -9999\n 10.5 11.5 12.5\n 20.5 21.5 -9999\n--wcs--\n';
+  const g = parseArcGrid(text);
+  assert.equal(g.w, 3);
+  assert.equal(g.h, 2);
+  assert.ok(Math.abs(g.north - 41.02) < 1e-9 && Math.abs(g.east - 1.03) < 1e-9);
+  assert.equal(g.data[5], -9999);
+  const base = { heightAt: () => 999 };
+  const dem = new LayeredDem(base, [g]);
+  assert.ok(dem.fine);
+  // Top-left cell centre: row 0 is the north row.
+  assert.ok(Math.abs(dem.heightAt(41.015, 1.005) - 10.5) < 1e-6);
+  // Next to the no-data cell: falls back to the base DEM.
+  assert.equal(dem.heightAt(41.005, 1.025), 999);
+  // Outside the raster: base.
+  assert.equal(dem.heightAt(42, 2), 999);
+});
+
+test('towns get pavements cut at junctions; drops get guardrails', () => {
+  // A main street with a cross street and a row of buildings along it.
+  const town = {
+    roads: [
+      { id: 1, tags: { highway: 'residential' }, pts: [ll(-150, 0), ll(150, 0)] },
+      { id: 2, tags: { highway: 'residential' }, pts: [ll(0, -150), ll(0, 150)] },
+    ],
+    buildings: Array.from({ length: 12 }, (_, k) => {
+      const x = -140 + k * 24;
+      return { id: 100 + k, tags: { building: 'apartments' }, pts: [ll(x, 12), ll(x + 14, 12), ll(x + 14, 26), ll(x, 26), ll(x, 12)] };
+    }),
+    forests: [], trees: [],
+  };
+  const [n, w] = ll(-180, -180), [s, e] = ll(180, 180);
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: { heightAt: () => 0 }, osm: town }, { trees: false });
+  const walk = t.meshes.filter((m) => m.material === 'sidewalk');
+  assert.ok(walk.length && t.stats.sidewalks >= 4, 'pavements: ' + t.stats.sidewalks);
+  assert.ok(t.stats.lamps > 5, 'lamps ' + t.stats.lamps);
+  // No pavement inside the cross street's carriageway (|x| < width/2 around x = 0).
+  for (const m of walk) for (let i = 0; i < m.positions.length; i += 3) {
+    const x = m.positions[i], z = m.positions[i + 2];
+    if (Math.abs(z) > 8) assert.ok(Math.abs(x) > 2.5, `pavement crosses the side street at x=${x.toFixed(1)}, z=${z.toFixed(1)}`);
+  }
+  // Pavement is raised above the road.
+  const road = t.meshes.find((m) => m.surface === 'ROAD' && m.material.startsWith('asphalt'));
+  assert.ok(Math.max(...walk[0].positions.filter((_, i) => i % 3 === 1)) > Math.max(...road.positions.filter((_, i) => i % 3 === 1)));
+
+  // A rural road along the edge of a slope that drops 6 m on one side.
+  const cliff = { heightAt: (lat, lon) => { const z = proj.toXZ(lat, lon)[1]; return z > 6 ? -0.5 * (z - 6) : 0; } };
+  const t2 = buildTrack({ route: [ll(-200, 0), ll(200, 0)], dem: cliff, osm: { roads: [] } }, { corridor: 60, buildings: false, trees: false });
+  assert.ok(t2.stats.guardrailKm > 0.3, 'guardrail km ' + t2.stats.guardrailKm);
+  const rail = t2.meshes.find((m) => m.material === 'guardrail');
+  // only on the drop side (z > 0)
+  for (let i = 2; i < rail.positions.length; i += 3) assert.ok(rail.positions[i] > 0, 'rail on the drop side');
+});
+
+test('Spanish Cadastre building parts are parsed and only fill OSM gaps', async () => {
+  const { parseBuildingParts, fetchCatastroGaps, selectionCells } = await import('../src/data/catastro.js');
+  const part = (id, floors, ring) => `<gml:featureMember><bu-ext2d:BuildingPart gml:id="${id}"><gml:patches><gml:PolygonPatch><gml:exterior><gml:LinearRing><gml:posList srsDimension="2" count="5">${ring}</gml:posList></gml:LinearRing></gml:exterior></gml:PolygonPatch></gml:patches><bu-ext2d:numberOfFloorsAboveGround>${floors}</bu-ext2d:numberOfFloorsAboveGround></bu-ext2d:BuildingPart></gml:featureMember>`;
+  const xml = part('A_part1', 3, '41.3550 1.8450 41.3552 1.8450 41.3552 1.8453 41.3550 1.8453 41.3550 1.8450') +
+    part('A_part2', 0, '41.3550 1.8460 41.3551 1.8460 41.3551 1.8461 41.3550 1.8461 41.3550 1.8460') +
+    part('B_part1', 1, '41.3540 1.8440 41.35405 1.8440 41.35405 1.84407 41.3540 1.84407 41.3540 1.8440');
+  const parts = parseBuildingParts(xml);
+  assert.equal(parts.length, 2, 'underground part skipped');
+  assert.equal(parts[0].tags['building:levels'], '3');
+  assert.deepEqual(parts[0].pts[0], [41.355, 1.845]);
+  assert.equal(parts[1].tags.building, 'house');
+  // Cells: a cell with plenty of OSM buildings is not queried; a duplicate is dropped.
+  const box = { south: 41.3535, west: 1.8435, north: 41.3555, east: 1.8465 };
+  assert.ok(selectionCells({ box }).length >= 1);
+  const osmB = [{ id: 1, pts: [[41.3549, 1.8449], [41.3553, 1.8449], [41.3553, 1.8454], [41.3549, 1.8454], [41.3549, 1.8449]] }];
+  let calls = 0;
+  const out = await fetchCatastroGaps({ box }, osmB, { fetchImpl: async () => { calls++; return { ok: true, text: async () => xml }; } });
+  assert.ok(calls >= 1);
+  assert.equal(out.buildings.length, 1, 'the part inside an OSM building is not duplicated');
+  assert.equal(out.buildings[0].id, 'B_part1');
 });
