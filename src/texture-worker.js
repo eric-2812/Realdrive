@@ -1,6 +1,6 @@
 // Turns the web textures into the DDS files Assetto Corsa reads, off the main thread.
 import { encodeDDS } from './core/dds.js';
-import { encodeDDSDXT1 } from './core/dxt.js';
+import { encodeDDSDXT1, encodeDDSDXT5 } from './core/dxt.js';
 import { HAS_ALPHA, canvas, drawTexture, isDrawn, textureUrl } from './ui/textures.js';
 
 self.onmessage = async (e) => {
@@ -27,7 +27,7 @@ self.onmessage = async (e) => {
           const px = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
           // The game expects normal maps with green pointing down.
           if (name.endsWith('_n')) for (let i = 1; i < px.length; i += 4) px[i] = 255 - px[i];
-          dds = HAS_ALPHA.test(name) ? encodeDDS(px, c.width, c.height, { cutout: /^(tree_|bush|railing)/.test(name) }) : encodeDDSDXT1(px, c.width, c.height);
+          dds = HAS_ALPHA.test(name) ? encodeDDSDXT5(px, c.width, c.height, { cutout: /^(tree_|leaf_|bush|railing|signs|tuft)/.test(name) }) : encodeDDSDXT1(px, c.width, c.height);
         }
         textures[`rd_${name}.dds`] = dds;
         transfer.push(dds.buffer);

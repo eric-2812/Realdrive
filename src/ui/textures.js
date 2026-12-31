@@ -1,9 +1,9 @@
 // Where each texture comes from: baked files in public/tex (see tools/bake) or, for a
 // few plain metal ones, drawn here. Works in the page and in workers.
 
-const DRAWN = { rail, guardrail, lamp, lamp_glass: lampGlass, backdrop: plainLand, backdrop_near: plainLand };
+const DRAWN = { awning, contact, rail, guardrail, lamp, lamp_glass: lampGlass, backdrop: plainLand, backdrop_near: plainLand };
 /** Textures with see-through parts. */
-export const HAS_ALPHA = /^(tree_|bush|railing|verge|paint)/;
+export const HAS_ALPHA = /^(tree_|leaf_|bush|railing|verge|paint|signs|tuft|manhole|contact)/;
 
 export const isDrawn = (name) => name in DRAWN;
 export const drawTexture = (name) => DRAWN[name]();
@@ -61,20 +61,42 @@ function rail() {
   return c;
 }
 
-/** W-beam: v runs across the beam height, u along 4 m. */
+/** Galvanised steel of the guardrail: u runs along 4 m, v across the beam. */
 function guardrail() {
   const c = canvas(512, 128), ctx = c.getContext('2d');
-  const g = ctx.createLinearGradient(0, 0, 0, 128);
-  for (const [t, v] of [[0, 128], [0.18, 184], [0.32, 104], [0.5, 172], [0.68, 104], [0.82, 184], [1, 122]]) g.addColorStop(t, `rgb(${v},${v + 3},${v + 5})`);
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 512, 128);
+  noisy(ctx, 512, 128, [150, 154, 157], 14, 73, 3);
   const rand = rng(74);
-  for (let i = 0; i < 900; i++) {
-    ctx.fillStyle = `rgba(${90 + rand() * 60},${80 + rand() * 50},70,0.13)`;
-    ctx.fillRect(rand() * 512, rand() * 128, 2 + rand() * 6, 1 + rand() * 2);
+  for (let i = 0; i < 260; i++) {
+    ctx.fillStyle = `rgba(${96 + rand() * 50},${84 + rand() * 40},66,0.12)`;
+    ctx.fillRect(rand() * 512, rand() * 128, 3 + rand() * 16, 1 + rand() * 3);
   }
-  ctx.fillStyle = 'rgba(40,40,44,0.8)'; // bolts at the splice every 4 m
-  for (const y of [40, 88]) for (const x of [6, 18]) ctx.fillRect(x, y, 5, 5);
+  ctx.fillStyle = 'rgba(40,40,44,0.75)'; // splice and its bolts every 4 m
+  ctx.fillRect(0, 0, 2, 128);
+  for (const y of [26, 62, 98]) for (const x of [8, 22]) ctx.fillRect(x, y, 5, 5);
+  return c;
+}
+
+/** Four striped canvases side by side: slope above, scalloped flap below. */
+function awning() {
+  const c = canvas(1024, 256), ctx = c.getContext('2d');
+  [['#8f2f2b', '#e6dfd0'], ['#2f5a43', '#e4dfcf'], ['#34506f', '#e3e0d6'], ['#b98a3c', '#eae2cf']].forEach(([a, b], k) => {
+    for (let i = 0; i < 8; i++) { ctx.fillStyle = i % 2 ? b : a; ctx.fillRect(k * 256 + i * 32, 0, 32, 256); }
+  });
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, 'rgba(0,0,0,0.12)'); g.addColorStop(0.7, 'rgba(0,0,0,0.02)'); g.addColorStop(0.8, 'rgba(0,0,0,0.3)'); g.addColorStop(0.83, 'rgba(0,0,0,0.06)'); g.addColorStop(1, 'rgba(0,0,0,0.2)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 1024, 256);
+  return c;
+}
+
+/** Shade under a parked car. */
+function contact() {
+  const c = canvas(128, 128), ctx = c.getContext('2d'), img = ctx.createImageData(128, 128);
+  for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) {
+    const edge = (v) => Math.min(1, (64 - Math.abs(v - 63.5)) / 26), k = edge(x) * edge(y);
+    img.data[(y * 128 + x) * 4 + 3] = 205 * k * k * (3 - 2 * k);
+  }
+  ctx.putImageData(img, 0, 0);
   return c;
 }
 

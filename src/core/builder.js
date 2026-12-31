@@ -12,6 +12,7 @@ import { SegmentIndex, pointInPolygon } from './spatial.js';
 import { buildTerrain } from './terrain.js';
 import { addBuilding } from './buildings.js';
 import { KERB, addGuardrails, addLamps, addSidewalks, addVerges, railAlong } from './roadside.js';
+import { addRetainingWalls, collectStreet, placeStreet } from './streetscape.js';
 import { paintLines, paintStopLines, paintZebra, roadPainter } from './markings.js';
 import { SPECIES, addPlant, pickSpecies } from './vegetation.js';
 import { buildBackdrop } from './backdrop.js';
@@ -802,7 +803,11 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
   // --- Road ribbons, tunnel tubes and bridge railings ------------------------------
   onProgress('ribbons');
   let roadLength = 0;
-  const furniture = { sidewalks: 0, lamps: 0, railM: 0, stops: 0, zebras: 0 };
+  const furniture = { sidewalks: 0, lamps: 0, railM: 0, stops: 0, zebras: 0, cars: 0, signs: 0 };
+  const models = input.models || {};
+  const street = []; // everything proposed along the roads, placed once all are known
+  const streetRand = rng(987654);
+  const nearBuilding = (x, z, d) => bldIdx.segs.length > 0 && bldIdx.nearestDist(x, z, d) < d;
   // Zebra crossings mapped in OSM, as distances along the road they are on.
   const crossings = new Map();
   for (const [la, lo] of osm.crossings || []) {
@@ -925,27 +930,47 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     const hasWalk = (side, i) => (r.sw[side]?.[i] || 0) > 0;
     if (r.sw[1] || r.sw[-1]) {
       furniture.sidewalks += addSidewalks({ frames, widths: r.sw, inner: half + EDGE, lift: (ri % 7) * 0.003, meshes, chunkOf, onOtherRoad: other });
-      furniture.lamps += addLamps({ frames, widths: r.sw, inner: half + EDGE, meshes, chunkOf, onOtherRoad: other, budget: lampBudget });
+      addLamps({ frames, widths: r.sw, inner: half + EDGE, onOtherRoad: other, budget: lampBudget, put: (x, y, z, angle) => street.push({ kind: 'lamp', model: 'lamp', x, y, z, angle }) });
     }
     addVerges({ frames, half: half + EDGE, lift, surface: surf, meshes, chunkOf, open: (side, i) => !hasWalk(side, i), onOtherRoad: other });
     if (r.mat !== 'dirt' && (r.main || r.level >= 2)) {
       furniture.railM += addGuardrails({ frames, offset: half + EDGE + 0.55, ground: raw, meshes, chunkOf, onOtherRoad: onOtherRoad(r.rid, 1), skip: (x, z, side, i) => hasWalk(side, i) || nearOsmRail(x, z) });
     }
+    const oneway = /^(yes|1|-1|true)$/.test(r.tags?.oneway || '') || r.tags?.highway === 'motorway' || r.tags?.junction === 'roundabout';
+    const stops = [], zebras = [];
+    const furnish = () => {
+      if (o.props === false) return;
+      collectStreet(street, { frames, half: half + EDGE, sw: r.sw, main: r.main, level: r.level, oneway, dirt: r.mat === 'dirt' }, {
+        other: onOtherRoad(r.rid, 0.5), rand: streetRand, heightAt, zebras, stops, rocky: !(r.sw[1] || r.sw[-1]),
+        railed: (side, i) => { const f = frames[i], e = half + EDGE, at = (k) => raw(f.x + f.nx * side * (e + k), f.z + f.nz * side * (e + k)); return f.y - Math.min(at(4.55), at(9.55)) > 2 || nearOsmRail(f.x + f.nx * side * e, f.z + f.nz * side * e); },
+      });
+      if (r.sw[1] || r.sw[-1]) furniture.wallM = (furniture.wallM || 0) + addRetainingWalls({ frames, edge: (side, i) => (hasWalk(side, i) ? half + EDGE + r.sw[side][i] : 0), ground: heightAt, meshes, chunkOf, blocked: (x, z, d) => nearBuilding(x, z, d) || carriageDist(x, z, 4) < 1 });
+    };
     // Paint.
-    if (r.surface !== 'ROAD' || cumulative(pts).at(-1) < 6) return;
+    if (r.surface !== 'ROAD' || cumulative(pts).at(-1) < 6) { furnish(); return; }
     const p = roadPainter({ frames, heightAt: (x, z, i) => surf(x, z, i) + lift, meshes, chunkOf });
     const rank = r.main ? 9 : r.level;
-    const oneway = /^(yes|1|-1|true)$/.test(r.tags?.oneway || '') || r.tags?.highway === 'motorway' || r.tags?.junction === 'roundabout';
     const lanes = parseInt(r.tags?.lanes, 10) || 0;
     const onBigger = onOtherRoad(r.rid, 0.05, rank);
     if (r.mat === 'asphalt_lines') paintLines(p, { half, oneway, lanes, onAnyRoad: onOtherRoad(r.rid, 0.3), onBiggerRoad: onBigger });
-    if (r.level >= 1 && !r.main) furniture.stops += paintStopLines(p, { half, oneway, onBiggerRoad: onOtherRoad(r.rid, 0.05, rank + 1) });
-    for (const c of crossings.get(r.rid) || []) if (paintZebra(p, c, half)) furniture.zebras++;
+    if (r.level >= 1 && !r.main) stops.push(...paintStopLines(p, { half, oneway, onBiggerRoad: onOtherRoad(r.rid, 0.05, rank + 1) }));
+    furniture.stops += stops.length;
+    for (const c of crossings.get(r.rid) || []) if (paintZebra(p, c, half)) zebras.push(c);
+    furniture.zebras += zebras.length;
+    furnish();
   });
 
   // --- Buildings -------------------------------------------------------------------
   let buildingCount = 0;
-  const detailBudget = { balconies: o.maxBalconies ?? 9000 };
+  const detailBudget = { balconies: o.maxBalconies ?? 9000, windows: o.maxWindows ?? 14000, reach: 42 };
+  // Windows with real depth: as far from the roads as the budget allows.
+  const facing = [0, 0, 0, 0], REACH = [42, 30, 20, 12];
+  for (const { outer, tags } of placed) for (let i = 0; i < outer.length; i++) {
+    const [x1, z1] = outer[i], [x2, z2] = outer[(i + 1) % outer.length], d = carriageDist((x1 + x2) / 2, (z1 + z2) / 2, 45);
+    const n = (Math.hypot(x2 - x1, z2 - z1) / 3.6) * Math.max(1, (parseFloat(tags.height) || (parseFloat(tags['building:levels']) || 2.5) * 3.2) / 3.2);
+    REACH.forEach((m, k) => { if (d < m) facing[k] += n * 0.7; });
+  }
+  detailBudget.reach = REACH[facing.findIndex((n) => n < detailBudget.windows)] || 12;
   if (placed.length) {
     onProgress('buildings');
     for (const p of placed) {
@@ -961,7 +986,8 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
         photoChunks,
         triUp,
         chunkOf,
-        roadDistance: (x, z) => carriageDist(x, z, 30),
+        roadDistance: (x, z) => carriageDist(x, z, 45),
+        models,
         budget: detailBudget,
       });
       if (ok) buildingCount++;
@@ -970,9 +996,16 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
 
   // --- Trees ------------------------------------------------------------------------
   let treeCount = 0;
+  // Triangles left for 3D trees; the ones further from the road are pictures.
+  const treeBudget = { tris: o.maxTreeTris ?? 700000 };
+  const driveIdx = new SegmentIndex(64);
+  if (mainLine) driveIdx.addPolyline(mainLine, null);
+  /** How far something is from the drive, to decide what gets the detail. */
+  const priority = (x, z) => (mainLine ? Math.min(400, driveIdx.nearestDist(x, z, 400)) : hash(Math.floor(x * 5) * 13 + Math.floor(z * 5)) * 60);
   const treeOk = inner(3);
   /** Plant [x, z, height or 0, species or null, leaf type] spots where there is room. */
-  const plant = (set, spots, max) => {
+  const plant = (set, spots, max, tris = treeBudget.tris) => {
+    const list = [];
     for (const [x, z, height, kind, leaf] of spots) {
       if (treeCount >= max) break;
       if (!treeOk(x, z)) continue;
@@ -986,14 +1019,21 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       if (carriageDist(x, z, 4) < crown) continue;
       treeCount++;
       // On the terrain mesh, a little sunk so roots never show on slopes.
-      addPlant(set, chunkOf(x, z), species, x, y - 0.12 - h * 0.012, z, h, r * Math.PI);
+      const road = carriageDist(x, z, 45);
+      list.push({ x, y: y - 0.12 - h * 0.012, z, h, species, a: r * Math.PI, p: road < 45 ? road + priority(x, z) * 0.5 : Infinity });
+    }
+    list.sort((a, b) => a.p - b.p);
+    for (const t of list) {
+      const solid = t.p < Infinity && tris > 0 && models[t.species];
+      if (solid) for (const q of solid) { tris -= q.I.length / 3; treeBudget.tris -= q.I.length / 3; }
+      addPlant(set, chunkOf(t.x, t.z), t.species, t.x, t.y, t.z, t.h, t.a, solid ? models : null);
     }
   };
   const forests = osm.forests.map((f) => ({ poly: f.pts.map(([la, lo]) => proj.toXZ(la, lo)), leaf: f.tags?.leaf_type })).filter((f) => f.poly.length > 2);
   if (o.trees) {
     onProgress('trees');
     // Single OSM trees are mostly street trees.
-    plant(meshes, osm.trees.map(([la, lo]) => { const [x, z] = proj.toXZ(la, lo); return [x, z, 0, footIdx.segs.length && footIdx.nearestDist(x, z, 25) < 25 ? 'tree_street' : null]; }), o.maxTrees);
+    plant(meshes, osm.trees.map(([la, lo]) => { const [x, z] = proj.toXZ(la, lo); return [x, z, 0, footIdx.segs.length && footIdx.nearestDist(x, z, 25) < 25 ? 'tree_street' : null]; }), o.maxTrees, treeBudget.tris * (o.photo ? 0.5 : 1));
     // With aerial photos the forests are planted from the picture itself (see plantFromPhoto).
     if (!o.photo) {
       const rand = rng(1234567);
@@ -1035,6 +1075,23 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
     return { meshes: set.finish(), count: treeCount - before };
   };
 
+  // --- Street scene ----------------------------------------------------------------
+  const spawns = placeSpawns({ mainLine, roads, proj, start: o.start, slots: o.gridSlots });
+  if (o.props !== false) {
+    onProgress('props');
+    // Stones and bushes at the foot of cuttings, which hide the hard edge of the rock face.
+    for (const [x, y, z, mat] of terrain.scarps) {
+      const r = streetRand(), road = carriageDist(x, z, 40);
+      if (road < 2.4 || road >= 40) continue;
+      if (r < (mat === 'scarp_rock' ? 0.16 : 0)) street.push({ kind: 'rock', model: 'rock_' + 'abcd'[Math.floor(r * 997) % 4], x, y, z, angle: r * 900, scale: 0.6 + ((r * 7919) % 1) ** 2 * 1.5 });
+      else if (r > (mat === 'scarp_wall' ? 0.96 : 0.86)) street.push({ kind: 'shrub', model: 'bush', x, y: y - 0.15, z, angle: r * 900, scale: 0.8 + ((r * 7919) % 1) * 1.1 });
+    }
+  }
+  const starts = spawns ? [...spawns.grid, spawns.hotlap] : [];
+  const onGrid = (x, z) => starts.some((m) => Math.hypot(m[12] - x, m[14] - z) < 6);
+  const put = placeStreet(street.filter((e) => e.kind !== 'car' || !onGrid(e.x, e.z)), { meshes, models, chunkOf, heightAt, near: priority, blocked: nearBuilding });
+  Object.assign(furniture, { lamps: put.lamp || 0, cars: put.car || 0, signs: put.sign || 0 });
+
   // --- Beyond the selection -------------------------------------------------------
   let backdrop = null;
   if (input.farDem) {
@@ -1049,8 +1106,6 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
   }
 
   // --- Start / pit positions ----------------------------------------------------
-  onProgress('spawns');
-  const spawns = placeSpawns({ mainLine, roads, proj, start: o.start, slots: o.gridSlots });
 
   // --- Outline for the map image -------------------------------------------------
   const outline = mainLine
@@ -1075,6 +1130,8 @@ export function buildTrack(input, opts = {}, onProgress = () => {}) {
       buildings: buildingCount,
       sidewalks: furniture.sidewalks,
       lamps: furniture.lamps,
+      cars: furniture.cars,
+      signs: furniture.signs,
       guardrailKm: furniture.railM / 1000,
       stopLines: furniture.stops,
       zebras: furniture.zebras,

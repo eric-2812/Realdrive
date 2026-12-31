@@ -6,6 +6,7 @@
 // d the distance along the road and kind 0 = ground, 1 = bridge, 2 = tunnel.
 
 export const KERB = 0.15; // pavement height above the road
+export const EDGE_LIFT = 0.045; // how far the asphalt sits above the road's nominal height
 export const RAIL_POST_SPACING = 2;
 
 /** Add a quad, wound so that its face points along (dx, dy, dz). */
@@ -163,53 +164,51 @@ export function addGuardrails({ frames, offset, ground, minDrop = 2, meshes, chu
         const f = frames[i];
         pts.push([f.x + f.nx * s * offset, f.y, f.z + f.nz * s * offset, f.d]);
       }
-      metres += railAlong(pts, meshes, chunkOf);
+      metres += railAlong(pts, meshes, chunkOf, -s);
     }
   }
   return metres;
 }
 
-/** A W-beam rail on posts along [x, y (road level), z, distance] points. */
-export function railAlong(pts, meshes, chunkOf) {
+// Cross-section of a W-beam: [out towards the road, height above the road].
+const W_BEAM = [[0, 0.44], [0.075, 0.485], [0.075, 0.535], [0.005, 0.585], [0.005, 0.605], [0.075, 0.655], [0.075, 0.705], [0, 0.75]];
+
+/** A W-beam rail on posts along [x, y (road level), z, distance] points; `side` 1 or -1: which side the road is on. */
+export function railAlong(pts, meshes, chunkOf, side = 1) {
   let metres = 0;
   let nextPost = pts[0][3];
+  const normal = (i) => {
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)], l = Math.hypot(b[0] - a[0], b[2] - a[2]) || 1;
+    return [(-(b[2] - a[2]) / l) * side, ((b[0] - a[0]) / l) * side];
+  };
   for (let i = 1; i < pts.length; i++) {
     const [x0, y0, z0, d0] = pts[i - 1], [x1, y1, z1, d1] = pts[i];
     const len = Math.hypot(x1 - x0, z1 - z0);
     if (len < 0.01) continue;
     metres += len;
-    const ck = chunkOf(x0, z0);
-    const beam = meshes.reserve('guardrail', 'WALL', ck, 8);
-    const nx = -(z1 - z0) / len, nz = (x1 - x0) / len;
-    const uv = [[d0 / 4, 0], [d1 / 4, 0], [d1 / 4, 1], [d0 / 4, 1]];
-    const q = [[x0, y0 + 0.42, z0], [x1, y1 + 0.42, z1], [x1, y1 + 0.78, z1], [x0, y0 + 0.78, z0]];
-    quadFacing(beam, q, [nx, 0, nz], uv);
-    quadFacing(beam, q, [-nx, 0, -nz], uv);
-    const posts = meshes.reserve('lamp', null, ck, 40);
+    const ck = chunkOf(x0, z0), n0 = normal(i - 1), n1 = normal(i);
+    const beam = meshes.reserve('guardrail', 'WALL', ck, 64);
+    for (let k = 1; k < W_BEAM.length; k++) {
+      const [oa, ha] = W_BEAM[k - 1], [ob, hb] = W_BEAM[k], va = (ha - 0.44) / 0.31, vb = (hb - 0.44) / 0.31;
+      const q = [[x0 + n0[0] * oa, y0 + ha, z0 + n0[1] * oa], [x1 + n1[0] * oa, y1 + ha, z1 + n1[1] * oa], [x1 + n1[0] * ob, y1 + hb, z1 + n1[1] * ob], [x0 + n0[0] * ob, y0 + hb, z0 + n0[1] * ob]];
+      const uv = [[d0 / 4, va], [d1 / 4, va], [d1 / 4, vb], [d0 / 4, vb]], f = [n0[0] * (hb - ha), oa - ob, n0[1] * (hb - ha)];
+      quadFacing(beam, q, f, uv);
+      quadFacing(beam, q, f.map((v) => -v), uv);
+    }
+    const posts = meshes.reserve('lamp', null, ck, 80);
     while (nextPost <= d1) {
       const t = (nextPost - d0) / (d1 - d0 || 1);
-      const px = x0 + (x1 - x0) * t, pz = z0 + (z1 - z0) * t, py = y0 + (y1 - y0) * t;
-      box(posts, px + nx * 0.12, py + 0.2, pz + nz * 0.12, (x1 - x0) / len, (z1 - z0) / len, 0.05, 0.55, 0.05);
+      const px = x0 + (x1 - x0) * t, pz = z0 + (z1 - z0) * t, py = y0 + (y1 - y0) * t, ux = (x1 - x0) / len, uz = (z1 - z0) / len;
+      box(posts, px - n0[0] * 0.13, py + 0.17, pz - n0[1] * 0.13, ux, uz, 0.028, 0.57, 0.06);
+      box(posts, px - n0[0] * 0.035, py + 0.6, pz - n0[1] * 0.035, ux, uz, 0.06, 0.09, 0.04); // spacer
       nextPost += RAIL_POST_SPACING;
     }
   }
   return metres;
 }
 
-/** Six-sided tapered pole. */
-function pole(b, x, y0, y1, z, r0, r1) {
-  const N = 6;
-  for (let k = 0; k < N; k++) {
-    const a = (k / N) * Math.PI * 2, c = ((k + 1) / N) * Math.PI * 2;
-    const na = [Math.cos(a), 0, Math.sin(a)], nc = [Math.cos(c), 0, Math.sin(c)];
-    const v = [b.vertex(x + na[0] * r0, y0, z + na[2] * r0, k / N, 0, na), b.vertex(x + nc[0] * r0, y0, z + nc[2] * r0, (k + 1) / N, 0, nc), b.vertex(x + nc[0] * r1, y1, z + nc[2] * r1, (k + 1) / N, 1, nc), b.vertex(x + na[0] * r1, y1, z + na[2] * r1, k / N, 1, na)];
-    b.tri(v[0], v[2], v[1]);
-    b.tri(v[0], v[3], v[2]);
-  }
-}
-
-/** Street lamps every `spacing` metres where there is a pavement: pole, arm and head. */
-export function addLamps({ frames, widths, inner, spacing = 28, meshes, chunkOf, onOtherRoad, budget }) {
+/** Street lamps every `spacing` metres where there is a pavement; `put(x, y, z, angle)` places one. */
+export function addLamps({ frames, widths, inner, spacing = 28, put, onOtherRoad, budget }) {
   let count = 0, k = 0;
   const both = widths[1] && widths[-1] && inner > 4.2; // wide streets: alternate sides
   let next = frames[0].d + spacing / 2;
@@ -223,17 +222,7 @@ export function addLamps({ frames, widths, inner, spacing = 28, meshes, chunkOf,
       const off = inner + 0.5;
       const x = f0.x + (f1.x - f0.x) * t + f0.nx * side * off, z = f0.z + (f1.z - f0.z) * t + f0.nz * side * off;
       if (onOtherRoad(x, z)) continue;
-      const y = f0.y + (f1.y - f0.y) * t + KERB;
-      const ck = chunkOf(x, z), b = meshes.reserve('lamp', null, ck + 's', 80) /* own mesh: it has its own normals */;
-      const ix = -f0.nx * side, iz = -f0.nz * side; // towards the road
-      pole(b, x, y, y + 0.9, z, 0.11, 0.1);
-      pole(b, x, y + 0.9, y + 7.4, z, 0.075, 0.045);
-      const m = meshes.reserve('lamp', null, ck, 60);
-      box(m, x + ix * 0.7, y + 7.42, z + iz * 0.7, ix, iz, 0.72, 0.03, 0.03);
-      box(m, x + ix * 1.65, y + 7.43, z + iz * 1.65, ix, iz, 0.34, 0.05, 0.13);
-      const g = meshes.reserve('lamp_glass', null, ck, 4);
-      const P = (u, w) => [x + ix * (1.65 + u) - iz * w, y + 7.375, z + iz * (1.65 + u) + ix * w];
-      quadFacing(g, [P(-0.28, -0.1), P(0.28, -0.1), P(0.28, 0.1), P(-0.28, 0.1)], [0, -1, 0], [[0, 0], [1, 0], [1, 1], [0, 1]]);
+      put(x, f0.y + (f1.y - f0.y) * t + KERB, z, Math.atan2(-f0.nx * side, -f0.nz * side));
       count++;
       budget.left--;
     }

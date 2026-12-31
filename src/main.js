@@ -35,6 +35,7 @@ const ui = {
   side: $('#opt-side'),
   buildings: $('#opt-buildings'),
   trees: $('#opt-trees'),
+  props: $('#opt-props'),
   photo: $('#opt-photo'),
   snap: $('#opt-snap'),
 };
@@ -180,6 +181,19 @@ function log(text, cls = '') {
 }
 
 // --- Build ----------------------------------------------------------------------------------
+/** The library of 3D models (trees, cars, street furniture). A track without it still works. */
+let modelsPromise = null;
+function loadModels() {
+  modelsPromise ??= fetch(new URL('models/models.bin', document.baseURI)).then((r) => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.arrayBuffer();
+  }).catch((err) => {
+    modelsPromise = null; // try again next time
+    console.warn('3D models not loaded:', err.message);
+    return null;
+  });
+  return modelsPromise;
+}
 /** Start a worker that belongs to the current job, so cancelling stops it. */
 function startWorker(worker) {
   job.workers.add(worker);
@@ -261,10 +275,12 @@ async function build() {
         const cat = await fetchCatastroGaps(dataSel, osm.buildings, { signal, onProgress: (d, n) => (cli.textContent = t('stCatastro', d, n)) });
         osm.buildings.push(...cat.buildings);
         if (cat.buildings.length) credits.push(CATASTRO_CREDIT);
-        cli.textContent = t('stCatastroDone', cat.buildings.length);
+        if (cat.buildings.length || !cat.failed) cli.textContent = t('stCatastroDone', cat.buildings.length);
+        else cli.remove();
+        if (cat.failed) log(t('catastroPartial', cat.failed, cat.cells));
       } catch (err) {
         if (err.name === 'AbortError' || signal.aborted) throw err;
-        cli.textContent = t('stCatastroDone', 0);
+        cli.textContent = t('catastroPartial', 1, 1);
       }
     }
     let elevation = null;
@@ -302,9 +318,10 @@ async function build() {
       sideRoads: ui.side.checked,
       buildings: ui.buildings.checked,
       trees: ui.trees.checked,
+      props: ui.props.checked,
       start: sel.start,
     };
-    const buildPayload = { route, box: sel.box || null, osm, elevation, opts };
+    const buildPayload = { route, box: sel.box || null, osm, elevation, opts, models: await loadModels() };
     const onStage = (stage) => (stageLi.textContent = t('stBuild')[stage] || stage);
     // The elevation tiles are transferred to the worker; keep a copy in case we rebuild without photos.
     const elevationCopy = usePhoto ? copyElevation(elevation) : null;

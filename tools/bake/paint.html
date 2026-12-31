@@ -1,0 +1,24 @@
+<!doctype html><meta charset=utf-8><title>Prop painter</title>
+<!-- Paints the car, street-furniture and sign textures, and photographs grass tufts and a manhole cover. -->
+<script type=module>
+import * as THREE from '/node_modules/three/build/three.module.js';
+import { GLTFLoader } from '/node_modules/three/examples/jsm/loaders/GLTFLoader.js';
+import { CARS, paintCar } from './cars.js';
+import { paintSigns, paintStreet } from './street.js';
+const models = new URLSearchParams(location.search).get('models'), cv = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+// The same picture every time.
+let seed = 5; Math.random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+const out = {};
+for (const [n, c] of Object.entries(CARS)) { const k = cv(2048, 2048), x = k.getContext('2d'); c.colors.forEach((col, i) => { x.save(); x.translate((i & 1) * 1024, (i >> 1) * 1024); x.beginPath(); x.rect(0, 0, 1024, 1024); x.clip(); paintCar(x, c, col); x.restore(); }); out['car_' + n] = k; }
+{ const k = cv(1024, 1024); paintStreet(k.getContext('2d')); out.street = k; const q = cv(1024, 1024); paintSigns(q.getContext('2d')); out.signs = q; }
+const R = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true }); R.setClearColor(0, 0);
+const load = async (n) => { const g = (await new GLTFLoader().loadAsync(`${models}/${n}/${n}.gltf`)).scene; g.updateMatrixWorld(true); const l = []; g.traverse((m) => m.isMesh && l.push(m)); return l; };
+const shoot = (list, w, h, dir, tint = [1, 1, 1], fit) => { const sc = new THREE.Scene(), b = new THREE.Box3(); for (const m of list) { const g = m.geometry.clone().applyMatrix4(m.matrixWorld), x = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ map: m.material.map, color: new THREE.Color(...tint), side: THREE.DoubleSide, alphaTest: m.material.alphaTest || (m.material.transparent ? 0.35 : 0) })); sc.add(x); b.expandByObject(x); } sc.add(new THREE.HemisphereLight(0xffffff, 0xb0b090, 3)); const l = new THREE.DirectionalLight(0xffffff, 0.8); l.position.set(1, 3, 2); sc.add(l); const c = b.getCenter(new THREE.Vector3()), s = b.getSize(new THREE.Vector3()), W = fit ? Math.max(s.x, s.z) / 2 : s.x / 2, cam = new THREE.OrthographicCamera(-W, W, fit ? W : s.y / 2, fit ? -W : -s.y / 2, 0.001, 50); if (fit) cam.up.set(0, 0, -1); cam.position.copy(c).addScaledVector(dir, 10); cam.lookAt(c); R.setSize(w * 2, h * 2); R.render(sc, cam); const k = cv(w, h), x = k.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(R.domElement, 0, 0, w, h); return [k, s]; };
+{ // Four clumps of grass in a row, each made of a dozen photographed plants: two lush, one
+  // drier, one low.
+  const g = await load('grass_medium_02'), plants = g.map((m) => { const s = new THREE.Box3().setFromObject(m).getSize(new THREE.Vector3()), k = Math.min(500 / s.y, 700 / s.x); return shoot([m], Math.ceil(s.x * k), Math.ceil(s.y * k), new THREE.Vector3(0, 0, 1), [1.35, 1.5, 0.95])[0]; });
+  const T = 512, k = cv(T * 4, T), x = k.getContext('2d');
+  [[26, 0.95, ''], [30, 0.8, ''], [24, 0.9, 'sepia(0.45) saturate(1.1) brightness(1.15)'], [34, 0.55, '']].forEach(([n, top, f], t) => { x.save(); x.beginPath(); x.rect(t * T + 6, 0, T - 12, T); x.clip(); for (let i = 0; i < n; i++) { const p = plants[Math.floor(Math.random() * plants.length)], c = (i / (n - 1)) * 2 - 1, h = T * top * (0.5 + Math.random() * 0.5) * (1 - c * c * 0.45), w = Math.min((p.width / p.height) * h, T * 0.6) * 1.15; x.filter = `${f} brightness(${0.75 + Math.random() * 0.45})`; x.setTransform(Math.random() < 0.5 ? -1 : 1, 0, 0, 1, t * T + T / 2 + c * T * 0.36, 0); x.drawImage(p, -w / 2, T - h, w, h + 2); } x.restore(); x.setTransform(1, 0, 0, 1, 0, 0); }); out.tuft = k; }
+out.manhole = shoot(await load('water_manhole_cover'), 256, 256, new THREE.Vector3(0, 1, 0), [1.1, 1.1, 1.1], true)[0];
+window.result = Object.fromEntries(Object.entries(out).map(([n, c]) => [n, c.toDataURL('image/png')])); window.ready = true;
+</script>

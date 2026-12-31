@@ -34,6 +34,14 @@ export class Viewer {
     sun.shadow.mapSize.set(SHADOW_MAP, SHADOW_MAP);
     sun.shadow.bias = -0.0004;
     this.scene.add(sun, sun.target);
+    // What glass and car paint mirror: the sky above, a grey street below.
+    const pm = new THREE.PMREMGenerator(r), env = new THREE.Scene();
+    env.add(makeSky(SUN));
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(50, 32).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x6f6d68 }));
+    floor.position.y = -1.5;
+    env.add(floor);
+    this.env = pm.fromScene(env, 0, 0.1, 100).texture;
+    pm.dispose();
     this.group = new THREE.Group();
     this.scene.add(this.group);
     this.textures = new Map(); // name -> THREE.Texture, kept between tracks
@@ -131,7 +139,10 @@ export class Viewer {
     if (this.materials.has(name)) return this.materials.get(name);
     const spec = materialSpec(name) || materialSpec('grass');
     const { txDiffuse, txNormal, txMask, txDetailR, txDetailG, txDetailB, txDetailA } = spec.maps;
-    const mat = new THREE.MeshLambertMaterial({ map: this.texture(txDiffuse, previews) });
+    // Shiny things: the game adds a reflection that grows at grazing angles. The preview gets
+    // the same from a standard material with a little roughness.
+    const face = spec.properties.find((p) => p.name === 'fresnelC')?.a, map = this.texture(txDiffuse, previews);
+    const mat = face !== undefined ? new THREE.MeshStandardMaterial({ map, roughness: face > 0.04 ? 0.12 : 0.6, metalness: 0, envMap: this.env, envMapIntensity: name.startsWith('car_') ? 1.1 : 0.9 }) : new THREE.MeshLambertMaterial({ map });
     if (txNormal) mat.normalMap = this.texture(txNormal, previews);
     if (spec.alphaTested) Object.assign(mat, { alphaTest: 0.35, alphaToCoverage: true });
     if (spec.blend) Object.assign(mat, { transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 });
@@ -157,6 +168,13 @@ export class Viewer {
     return mat;
   }
 
+  /** Leaves cast the shadow of the leaves, not of the card they are drawn on. */
+  cutShadow(name, previews) {
+    const key = name + ' shadow';
+    if (!this.materials.has(key)) this.materials.set(key, new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: this.texture(materialSpec(name).maps.txDiffuse, previews), alphaTest: 0.35 }));
+    return this.materials.get(key);
+  }
+
   resize() {
     const w = this.container.clientWidth || 1, h = this.container.clientHeight || 1;
     this.renderer.setSize(w, h, false);
@@ -178,6 +196,7 @@ export class Viewer {
     this.loading = [];
     texturesFor([...new Set(track.meshes.map((m) => m.material))]).forEach((n) => n !== 'mask_r' && !(n.startsWith('mask_') && !previews[n]) && !previews[n] && this.texture(n, previews));
     for (const m of track.meshes) {
+      if (m.hidden) continue; // collision only
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
       g.setAttribute('normal', new THREE.BufferAttribute(m.normals, 3));
@@ -185,10 +204,11 @@ export class Viewer {
       g.setIndex(new THREE.BufferAttribute(m.indices, 1));
       g.computeBoundingSphere();
       const mesh = new THREE.Mesh(g, this.material(m.material, previews));
-      const spec = materialSpec(m.material), plant = /^(tree_|bush)/.test(m.material);
+      const spec = materialSpec(m.material), plant = /^(tree_|bush|leaf_|tuft)/.test(m.material);
       const ground = m.surface && m.surface !== 'WALL';
       mesh.castShadow = !spec?.blend && !ground && !m.material.startsWith('backdrop');
-      mesh.receiveShadow = !plant && !m.material.startsWith('backdrop');
+      if (plant && spec?.alphaTested) mesh.customDepthMaterial = this.cutShadow(m.material, previews);
+      mesh.receiveShadow = (!plant || m.material === 'tuft') && !m.material.startsWith('backdrop');
       if (spec?.blend) mesh.renderOrder = m.material === 'paint' ? 2 : 1;
       this.group.add(mesh);
     }

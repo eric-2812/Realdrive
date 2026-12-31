@@ -8,6 +8,7 @@ import { withTimeout } from './net.js';
 
 const CELL_LAT = 0.0045; // ~500 m
 const MAX_CELLS = 40;
+const GIVE_UP = 12; // failed requests in a row that mean the service is down or refusing us
 const URL = 'https://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx?service=WFS&version=2.0.0&request=GetFeature&TYPENAMES=BU:BuildingPart&SRSNAME=EPSG::4258';
 export const CATASTRO_CREDIT = 'Edificios: Dirección General del Catastro (INSPIRE)';
 
@@ -97,17 +98,20 @@ export async function fetchCatastroGaps(sel, osmBuildings, { signal, onProgress 
   }, 0);
   const gaps = all.filter((c) => count(c) < 4).slice(0, MAX_CELLS);
   const found = new Map();
-  let failed = 0, done = 0, next = 0;
+  let failed = 0, done = 0, next = 0, streak = 0;
   // The service often drops a request: try again, then ask for the cell in four pieces.
   const load = async (c, tries, split) => {
     for (let k = 0; k < tries; k++) {
+      if (streak >= GIVE_UP) return false;
       try {
         const res = await fetchImpl(`${URL}&BBOX=${c.south.toFixed(6)},${c.west.toFixed(6)},${c.north.toFixed(6)},${c.east.toFixed(6)}`, { signal: withTimeout(signal, 45000) });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         for (const b of parseBuildingParts(await res.text())) found.set(b.id, b);
+        streak = 0;
         return true;
       } catch (e) {
         if (signal?.aborted) throw e;
+        streak++;
         await new Promise((r) => setTimeout(r, retryMs * (k + 1)));
       }
     }

@@ -96,19 +96,19 @@ export function paintLines(p, { half, oneway, lanes, onAnyRoad, onBiggerRoad }) 
   }
 }
 
-/** Stop line across the approaching lane where this road runs into a bigger one. */
+/** Stop line across the approaching lane where this road runs into a bigger one. Returns [{d, dir}]. */
 export function paintStopLines(p, { half, oneway, onBiggerRoad }) {
-  let count = 0;
+  const count = [];
   const open = openRanges(p, 0, (x, z) => !onBiggerRoad(x, z), 1);
   for (const [a, b] of open) {
     if (b - a < 10) continue;
     if (b < p.total - 0.2 || onBiggerRoad(p.at(p.total).x, p.at(p.total).z)) {
       p.patch(b - 1.3, b - 0.9, oneway ? -half + 0.3 : 0.1, half - 0.3);
-      count++;
+      count.push({ d: b - 1.1, dir: 1 });
     }
     if (!oneway && a > 0.2) {
       p.patch(a + 0.9, a + 1.3, -half + 0.3, -0.1);
-      count++;
+      count.push({ d: a + 1.1, dir: -1 });
     }
   }
   return count;

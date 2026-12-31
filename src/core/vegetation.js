@@ -1,23 +1,34 @@
-// Trees and bushes as crossed billboards. Each texture holds two views of a real 3D
-// tree: the front (left half) and the side (right half), one per plane.
+// Trees and bushes. Near the road they are 3D models (trunk, branches and leaf cards, see
+// tools/bake/trees.html); further away, crossed billboards with pictures of those same
+// models: the front (left half of the texture) and the side (right half), one per plane.
 
-// width / height of each view, as baked (see tools/bake).
+import { stampModel } from './models.js';
+
+// aspect: width / height of the pictures; top: their height for a tree of height 1, as
+// printed by trees.cjs. slim: how much the crown is narrowed. h: range of heights, m.
 export const SPECIES = {
-  tree_pine: { aspect: 0.46, h: [8, 15] },
-  tree_fir: { aspect: 0.61, h: [9, 18] },
-  tree_oak: { aspect: 0.98, h: [4.5, 8] },
-  tree_broad: { aspect: 1.28, h: [6, 11] },
-  tree_street: { aspect: 0.96, h: [6, 9.5] },
-  bush: { aspect: 2.08, h: [0.9, 1.9] },
+  tree_pine: { aspect: 1.792, top: 1.077, slim: 0.62, h: [7.5, 13] },
+  tree_fir: { aspect: 0.725, top: 0.994, slim: 0.95, h: [9, 18] },
+  tree_oak: { aspect: 1.105, top: 1.014, slim: 0.95, h: [4.5, 8] },
+  tree_broad: { aspect: 1.354, top: 1.04, slim: 0.8, h: [6, 11] },
+  tree_street: { aspect: 1.282, top: 1.057, slim: 0.88, h: [6, 9.5] },
+  bush: { aspect: 2.271, top: 0.721, slim: 1, h: [1.1, 2.3] },
 };
 const UP = [0, 1, 0];
 
-export function addPlant(meshes, chunk, species, x, y, z, h, angle) {
+/** `models`: pass the library to get the 3D version. */
+export function addPlant(meshes, chunk, species, x, y, z, h, angle, models = null) {
+  const s = SPECIES[species], parts = models?.[species];
+  if (parts) {
+    stampModel(meshes, parts, chunk, x, y, z, angle, [h * s.slim, h, h * s.slim]);
+    return;
+  }
   const b = meshes.reserve(species, null, chunk, 16);
-  const w = h * SPECIES[species].aspect;
+  h *= s.top;
+  const w = h * s.aspect * s.slim;
   for (let q = 0; q < 2; q++) {
-    const a = angle + (q * Math.PI) / 2;
-    const dx = (Math.cos(a) * w) / 2, dz = (Math.sin(a) * w) / 2;
+    const a = angle + (q * Math.PI) / 2; // the pictures were taken from the model's +Z and +X
+    const dx = (Math.cos(a) * w) / 2, dz = (-Math.sin(a) * w) / 2;
     const u0 = q * 0.5 + 0.004, u1 = q * 0.5 + 0.496;
     const v0 = b.vertex(x - dx, y, z - dz, u0, 0.004, UP);
     const v1 = b.vertex(x + dx, y, z + dz, u1, 0.004, UP);

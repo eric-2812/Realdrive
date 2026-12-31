@@ -1,8 +1,8 @@
 {
-  "tree_pine": { "model": "pine_sapling_medium", "only": "^NurbsPath006", "w": 256, "h": 512, "tint": [2.0, 1.9, 1.35] },
-  "tree_fir": { "model": "fir_sapling_medium", "only": "^NurbsPath007", "w": 256, "h": 512, "tint": [1.25, 1.3, 1.1] },
-  "tree_oak": { "model": "island_tree_01", "w": 512, "h": 512, "tint": [0.95, 1.0, 0.95] },
-  "tree_broad": { "model": "jacaranda_tree", "w": 512, "h": 512, "tint": [1.45, 1.5, 1.1] },
-  "tree_street": { "model": "tree_small_02", "w": 512, "h": 512, "tint": [1.35, 1.3, 0.95] },
-  "bush": { "model": "searsia_lucida", "w": 512, "h": 256, "tint": [0.95, 1.0, 0.9] }
+  "tree_oak": { "model": "island_tree_01", "leaves": "leaves", "twigs": "branche", "trunk": "^island_tree_01$", "k": 62, "trunkTris": 420, "tint": [0.95, 1.0, 0.95], "size": 1.12 },
+  "tree_pine": { "model": "island_tree_02", "leaves": "leaves", "twigs": "branche", "trunk": "^island_tree_02$", "k": 60, "trunkTris": 420, "foliage": { "model": "pine_sapling_medium", "only": "NurbsPath007", "leaves": "twig", "r": 0.3 }, "tint": [2.0, 1.95, 1.3], "size": 1.25, "flat": 0.75 },
+  "tree_broad": { "model": "jacaranda_tree", "leaves": "leaves", "twigs": "branche", "trunk": "trunk", "k": 62, "trunkTris": 460, "tint": [1.45, 1.5, 1.1], "size": 1.12 },
+  "tree_street": { "model": "tree_small_02", "leaves": "leaves", "twigs": "branches", "trunk": "trunk", "k": 52, "trunkTris": 260, "tint": [1.35, 1.3, 0.95], "size": 1.15 },
+  "tree_fir": { "model": "fir_sapling_medium", "only": "NurbsPath007", "leaves": "twig", "twigs": "none", "trunk": "bra", "k": 62, "trunkTris": 160, "tint": [1.25, 1.3, 1.1], "size": 1.25 },
+  "bush": { "model": "searsia_lucida", "only": "Cube07[01]|Cube069", "leaves": "leaves", "twigs": "twigs|^searsia_lucida$", "trunk": "none", "k": 26, "trunkTris": 0, "tint": [0.95, 1.0, 0.9], "size": 1.25, "squash": 0.62 }
 }

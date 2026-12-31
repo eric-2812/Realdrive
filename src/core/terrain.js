@@ -88,6 +88,7 @@ export function buildTerrain(p) {
 
   // 3. Build the meshes, chunk by chunk.
   const photoChunks = new Map();
+  const scarps = []; // [x, y, z, material] of near-vertical faces
   let tris = 0;
   const cx0 = Math.floor(bounds.x0 / CHUNK), cx1 = Math.floor(bounds.x1 / CHUNK);
   const cz0 = Math.floor(bounds.z0 / CHUNK), cz1 = Math.floor(bounds.z1 / CHUNK);
@@ -126,13 +127,22 @@ export function buildTerrain(p) {
       };
       const steep = (t) => {
         const P = corners(t), up = normal(P)[1];
-        if (up > 0.76) return null;
-        if (inTown(P[0][0], P[0][2])) return 'scarp_wall';
+        if (up > 0.8) return null;
+        if (inTown(P[0][0], P[0][2])) return up > 0.76 ? null : 'scarp_wall';
+        // A steep bank still shows the photo, stretched; scrub planted on it hides that.
+        if (up >= 0.6) scarps.push([...P[0], 'bank']);
         return up < 0.6 ? 'scarp_rock' : null;
       };
       const stone = (mat, t) => {
         const P = corners(t), n = normal(P), w = meshes.reserve(mat, 'GRASS', cx + ',' + cz, 3);
-        triUp(w, ...P.map(([x, y, z]) => w.vertex(x, y, z, (n[2] > n[0] ? x : z) / 3.2, y / 3.2)));
+        const foot = P.reduce((a, q) => (q[1] < a[1] ? q : a)), face = n[2] > n[0];
+        scarps.push([...foot, mat]);
+        // Neighbouring faces share their corners, so the rock is shaded round, not faceted.
+        triUp(w, ...P.map((q) => {
+          const shared = (w.shared ??= new Map()), k = q[0] + ',' + q[2] + face;
+          if (!shared.has(k)) shared.set(k, w.vertex(...q, (face ? q[0] : q[2]) / 3.2, q[1] / 3.2));
+          return shared.get(k);
+        }));
       };
       const quad = (li, lj, s, alt) => {
         const a = vert(li, lj), bb = vert(li + s, lj), c = vert(li, lj + s), d = vert(li + s, lj + s);
@@ -170,5 +180,5 @@ export function buildTerrain(p) {
     return quadHeight(lattice(I, J), lattice(I + s, J), lattice(I, J + s), lattice(I + s, J + s), u / s, w / s, alt);
   };
 
-  return { photoChunks, heightAt, tris, fine: f, fineStep, step, fineCells };
+  return { photoChunks, scarps, heightAt, tris, fine: f, fineStep, step, fineCells };
 }

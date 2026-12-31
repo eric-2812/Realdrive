@@ -1,12 +1,8 @@
 // Minimal uncompressed DDS encoder (32-bit BGRA with a full mipmap chain).
 // Assetto Corsa reads DDS natively, and the mipmaps keep distant roads from shimmering.
 
-/**
- * @param {{cutout?: boolean, weights?: boolean}} [opts] cutout: for alpha-tested textures (leaves, railings).
- *   Each mip keeps the same share of visible pixels, so trees don't thin out far away.
- *   weights: the four channels are unrelated numbers, so average each on its own.
- */
-export function encodeDDS(rgba, width, height, { cutout = false, weights = false } = {}) {
+/** Mipmap chain: [{w, h, data}]. */
+export function mipmaps(rgba, width, height, cutout = false, weights = false) {
   const levels = [];
   let w = width, h = height, data = rgba;
   for (;;) {
@@ -22,6 +18,16 @@ export function encodeDDS(rgba, width, height, { cutout = false, weights = false
     keepCoverage(levels);
     bleedColour(levels);
   }
+  return levels;
+}
+
+/**
+ * @param {{cutout?: boolean, weights?: boolean}} [opts] cutout: for alpha-tested textures (leaves, railings).
+ *   Each mip keeps the same share of visible pixels, so trees don't thin out far away.
+ *   weights: the four channels are unrelated numbers, so average each on its own.
+ */
+export function encodeDDS(rgba, width, height, { cutout = false, weights = false } = {}) {
+  const levels = mipmaps(rgba, width, height, cutout, weights);
   const bodySize = levels.reduce((s, l) => s + l.w * l.h * 4, 0);
   const out = new Uint8Array(128 + bodySize);
   const v = new DataView(out.buffer);

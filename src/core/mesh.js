@@ -64,7 +64,7 @@ export function computeNormals(positions, indices) {
 /**
  * A collection of meshes keyed by material + physics surface + spatial chunk.
  * `surface` is an Assetto Corsa surface key (e.g. "ROAD", "GRASS", "WALL") or null for
- * purely visual geometry.
+ * purely visual geometry. Chunks ending in "#hidden" are physics only: never drawn.
  */
 export class MeshSet {
   constructor() {
@@ -100,7 +100,7 @@ export class MeshSet {
     const out = [];
     for (const g of [...this.done, ...this.groups.values()]) {
       if (g.builder.idx.length === 0) continue;
-      out.push({ material: g.material, surface: g.surface, chunk: g.chunk, opts: g.opts, ...g.builder.finish() });
+      out.push({ material: g.material, surface: g.surface, chunk: g.chunk, hidden: g.chunk.endsWith('#hidden'), opts: g.opts, ...g.builder.finish() });
     }
     return out;
   }

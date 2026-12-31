@@ -10,6 +10,7 @@
 // That layout installs by dragging the zip onto Content Manager, or by extracting it
 // into the Assetto Corsa root folder.
 
+import { RELIEF } from './facades.js';
 import { writeKn5 } from './kn5.js';
 
 const shading = (ambient, diffuse, specular = 0.05, exp = 8) => [
@@ -39,6 +40,8 @@ const layered = (diffuse, mask, details, repeats, props) => ({
   properties: [...props, ...['multR', 'multG', 'multB', 'multA'].map((name, i) => ({ name, a: 1 / repeats[i] })), { name: 'magicMult', a: 2 }],
 });
 const road = (tex, detail, repeat, spec) => layered(tex, 'mask_r', [detail, detail, detail, detail], [repeat, repeat, repeat, repeat], shading(0.42, 0.42, spec, 14));
+/** Mirrors the sky at grazing angles, like glass and car paint. */
+const glossy = (tex, props, face = 0.06, max = 0.5, exp = 4) => ({ maps: { txDiffuse: tex }, shader: 'ksPerPixelReflection', properties: [...props, { name: 'fresnelC', a: face }, { name: 'fresnelEXP', a: exp }, { name: 'fresnelMaxLevel', a: max }, { name: 'isAdditive', a: 0 }] });
 const cutout = (tex, props) => ({ maps: { txDiffuse: tex }, shader: 'ksPerPixelAT', alphaTested: true, cutout: true, properties: props });
 const overlay = (tex, props) => ({ maps: { txDiffuse: tex }, blend: true, cutout: true, properties: props });
 const wall = shading(0.44, 0.46, 0.03, 8);
@@ -79,8 +82,26 @@ export const MATERIALS = {
   tree_broad: cutout('tree_broad', leaf),
   tree_street: cutout('tree_street', leaf),
   bush: cutout('bush', leaf),
+  street: glossy('street', shading(0.42, 0.44, 0.2, 24), 0.02, 0.18),
+  signs: cutout('signs', shading(0.46, 0.46, 0.15, 24)),
+  tuft: cutout('tuft', leaf),
+  contact: overlay('contact', shading(0.3, 0.3, 0, 1)),
+  awning: plain('awning', shading(0.44, 0.44, 0.02, 6)),
+  manhole: overlay('manhole', shading(0.42, 0.42, 0.25, 24)),
 };
+for (const n of ['hatch', 'suv', 'sedan', 'van']) MATERIALS['car_' + n] = glossy('car_' + n, shading(0.38, 0.42, 0.5, 60), 0.07, 0.55);
+for (const n of ['oak', 'pine', 'broad', 'street', 'fir']) {
+  MATERIALS['leaf_tree_' + n] = cutout('leaf_tree_' + n, leaf);
+  MATERIALS['bark_tree_' + n] = plain('bark_tree_' + n, shading(0.44, 0.44, 0.01, 4));
+}
+MATERIALS.leaf_bush = cutout('leaf_bush', leaf);
+for (const n of ['cabinet', 'aircon', 'planter', 'planter_b', 'rock_a', 'rock_b', 'rock_c', 'rock_d']) MATERIALS['prop_' + n] = plain('prop_' + n, shading(0.42, 0.44, 0.04, 8));
 for (const n of ['fac_res_a', 'fac_res_b', 'fac_res_c', 'fac_res_d', 'fac_house_a', 'fac_house_b', 'fac_house_c']) MATERIALS[n] = plain(n, wall);
+// Window panes set back in the wall: the same picture, on a surface that reflects.
+for (const n of Object.keys(RELIEF)) MATERIALS[n + '_in'] = glossy(n, shading(0.4, 0.42, 0.3, 40), 0.05, 0.6);
+
+/** Distance (m, from the middle of a 256 m chunk) past which small things aren't drawn. */
+const lodOut = (name) => (name === 'tuft' ? 320 : /^(prop_|signs|street|car_|manhole|awning)/.test(name) && !/rock/.test(name) ? 750 : 0);
 
 const PHOTO = /^photo_(-?\d+_-?\d+)$/;
 /** Material for a name; "photo_<cx>_<cz>" is an aerial-photo terrain chunk. */
@@ -147,7 +168,7 @@ SHAPE_WIDTH = 1.0
 [RAIN_FX]
 PUDDLES_MATERIALS = ${roads.filter((n) => n.startsWith('rd_asphalt')).join(', ')}
 SOAKING_MATERIALS = ${roads.filter((n) => n.startsWith('rd_asphalt')).join(', ')}
-ROUGH_MATERIALS = ${[...terrain, ...materialNames.filter((n) => /^rd_(dirt|verge|scarp|tree_|bush|backdrop)/.test(n))].join(', ')}
+ROUGH_MATERIALS = ${[...terrain, ...materialNames.filter((n) => /^rd_(dirt|verge|scarp|tree_|leaf_|bark_|bush|tuft|backdrop|prop_rock)/.test(n))].join(', ')}
 LINES_MATERIALS = rd_paint
 ${materialNames.includes('rd_lamp_glass') ? `
 ; street lamps light up at night
@@ -243,8 +264,10 @@ export function buildScene(track, id) {
       name,
       mesh: m,
       material: used.indexOf(m.material),
-      castShadows: !materialSpec(m.material).blend && !m.material.startsWith('backdrop'),
+      castShadows: !m.hidden && !materialSpec(m.material).blend && !m.material.startsWith('backdrop'),
       transparent: !!materialSpec(m.material).blend,
+      renderable: !m.hidden,
+      lodOut: lodOut(m.material),
     });
   }
   const sp = track.spawns;

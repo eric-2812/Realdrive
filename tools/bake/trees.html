@@ -1,18 +1,88 @@
 <!doctype html><meta charset=utf-8><title>Tree baker</title>
-<!-- Renders a CC0 tree model from the front and the side into a texture for crossed billboards. -->
+<!-- Turns a CC0 scanned tree (millions of triangles) into a game tree:
+     - the trunk and main branches, simplified;
+     - its foliage grouped into clusters, each drawn as crossed cards with pictures of real clusters;
+     - a far version: front and side pictures of the result, for crossed billboards. -->
 <script type=module>
 import * as THREE from '/node_modules/three/build/three.module.js';
 import { GLTFLoader } from '/node_modules/three/examples/jsm/loaders/GLTFLoader.js';
-const q = new URLSearchParams(location.search), o = JSON.parse(q.get('o'));
-const g = (await new GLTFLoader().loadAsync(`${q.get('models')}/${o.model}/${o.model}.gltf`)).scene; g.updateMatrixWorld(true);
-const keep = o.only ? new RegExp(o.only) : null, W = o.w, H = o.h, SS = 2;
-const r = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true }); r.setSize(W * SS, H * SS); r.setClearColor(0, 0); r.outputColorSpace = THREE.SRGBColorSpace; r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap;
-const box = new THREE.Box3(), tint = new THREE.Color(...(o.tint ?? [1, 1, 1]));
-g.traverse((m) => { if (!m.isMesh) return; if (keep && !keep.test(m.name)) { m.visible = false; return; } box.expandByObject(m); const old = m.material, cut = old.alphaTest || (old.transparent ? 0.35 : 0);
-  m.material = new THREE.MeshStandardMaterial({ map: old.map, normalMap: old.normalMap, roughness: 1, side: THREE.DoubleSide, alphaTest: cut, color: cut ? tint : 0xffffff }); m.castShadow = m.receiveShadow = true; m.customDepthMaterial = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: old.map, alphaTest: cut || 0.01 }); });
-const s = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3()), D = s.length(), sc = new THREE.Scene(); sc.add(g);
-sc.add(new THREE.HemisphereLight(0xffffff, 0x8a8c70, 2.5)); const sun = new THREE.DirectionalLight(0xfff2dc, 2.2); sun.position.set(c.x + D * 0.3, c.y + D, c.z + D * 0.5); sun.target.position.copy(c); sun.castShadow = true; sun.shadow.mapSize.set(4096, 4096); Object.assign(sun.shadow.camera, { left: -D / 2, right: D / 2, top: D / 2, bottom: -D / 2, near: 0.01, far: D * 3 }); sun.shadow.bias = -0.002; sun.shadow.normalBias = 0.02; sc.add(sun, sun.target);
-const half = Math.max(s.x, s.z) / 2 * 1.02, out = document.createElement('canvas'); out.width = W * 2; out.height = H; const x = out.getContext('2d'); x.imageSmoothingQuality = 'high';
-[0, Math.PI / 2].forEach((a, i) => { const cam = new THREE.OrthographicCamera(-half, half, s.y / 2, -s.y / 2, 0.01, D * 4); const d = new THREE.Vector3(Math.sin(a), 0, Math.cos(a)); cam.position.copy(c).addScaledVector(d, D * 1.5); cam.lookAt(c); sun.position.copy(c).add(new THREE.Vector3(0, D, 0)).addScaledVector(d, D * 0.55); r.render(sc, cam); x.drawImage(r.domElement, i * W, 0, W, H); });
-window.result = { png: out.toDataURL('image/png'), aspect: (half * 2) / s.y }; window.ready = true;
+const q = new URLSearchParams(location.search), o = JSON.parse(q.get('o')), models = q.get('models');
+const { MeshoptSimplifier: MS } = await import(/* @vite-ignore */ q.get('meshopt')); await MS.ready;
+let seed = 7; const rnd = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+/** World-space triangles of the primitives whose material matches. */
+async function read(model, only, parts) {
+  const g = (await new GLTFLoader().loadAsync(`${models}/${model}/${model}.gltf`)).scene; g.updateMatrixWorld(true);
+  const out = {}; for (const k of Object.keys(parts)) out[k] = [];
+  g.traverse((m) => { if (!m.isMesh) return; let n = ''; for (let p = m; p; p = p.parent) n += p.name + ' '; if (only && !new RegExp(only).test(n)) return; for (const [k, re] of Object.entries(parts)) if (new RegExp(re).test(m.material.name)) { const geo = m.geometry.clone().applyMatrix4(m.matrixWorld); out[k].push({ geo, mat: m.material }); break; } });
+  return out;
+}
+const src = await read(o.model, o.only, { leaves: o.leaves, trunk: o.trunk, twigs: o.twigs });
+const box = new THREE.Box3(); for (const k of ['leaves', 'trunk']) for (const { geo } of src[k]) { geo.computeBoundingBox(); box.union(geo.boundingBox); }
+// Unit tree: 1 high, standing on the origin.
+const H = box.max.y - box.min.y, base = src.trunk[0]?.geo; let bx = (box.min.x + box.max.x) / 2, bz = (box.min.z + box.max.z) / 2;
+if (base) { const p = base.attributes.position; let sx = 0, sz = 0, n = 0; for (let i = 0; i < p.count; i++) if (p.getY(i) < box.min.y + H * 0.08 && p.getY(i) > box.min.y + H * 0.03) { sx += p.getX(i); sz += p.getZ(i); n++; } if (n) { bx = sx / n; bz = sz / n; } }
+const unit = new THREE.Matrix4().makeScale(1 / H, (1 / H) * (o.squash ?? 1), 1 / H).multiply(new THREE.Matrix4().makeTranslation(-bx, -box.min.y, -bz));
+for (const k in src) for (const s of src[k]) s.geo.applyMatrix4(unit);
+
+// --- foliage clusters: k-means over leaf triangles
+const pts = []; let total = 0; for (const { geo } of src.leaves) total += geo.index.count / 3;
+for (const { geo } of src.leaves) { const p = geo.attributes.position, ix = geo.index; const step = Math.max(1, Math.floor(total / 9000)); for (let t = 0; t < ix.count / 3; t += step) { const i = ix.getX(t * 3); pts.push([p.getX(i), p.getY(i), p.getZ(i)]); } }
+const D = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+let C = [pts[0]]; const near = pts.map((p) => D(p, C[0])); while (C.length < o.k) { let b = 0; for (let i = 0; i < pts.length; i++) if (near[i] > near[b]) b = i; C.push(pts[b]); pts.forEach((p, i) => (near[i] = Math.min(near[i], D(p, pts[b])))); }
+let cl; for (let it = 0; it < 14; it++) { cl = C.map(() => []); for (const p of pts) { let b = 0, bd = Infinity; C.forEach((c, i) => { const d = D(p, c); if (d < bd) { bd = d; b = i; } }); cl[b].push(p); } C = C.map((c, i) => cl[i].length ? [0, 1, 2].map((k) => cl[i].reduce((s, p) => s + p[k], 0) / cl[i].length) : c); }
+const clusters = C.map((c, i) => ({ c, n: cl[i].length, r: Math.sqrt(cl[i].reduce((s, p) => s + D(p, c), 0) / Math.max(1, cl[i].length)) })).filter((c) => c.n > 6);
+const mid = [0, 1, 2].map((k) => clusters.reduce((s, c) => s + c.c[k] * c.n, 0) / clusters.reduce((s, c) => s + c.n, 0));
+const reach = Math.max(...clusters.map((c) => Math.sqrt(D(c.c, mid)) + c.r));
+
+// --- pictures of four real clusters
+const T = 512, SS = 2, R = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true }); R.outputColorSpace = THREE.SRGBColorSpace; R.setClearColor(0, 0);
+const tint = new THREE.Color(...o.tint);
+const mat = (m, leaf) => new THREE.MeshLambertMaterial({ map: m.map, side: THREE.DoubleSide, alphaTest: m.alphaTest || (m.transparent ? 0.35 : 0), color: leaf ? tint : 0xffffff });
+let fol = src, folC = clusters, folR = null;
+if (o.foliage) { fol = await read(o.foliage.model, o.foliage.only, { leaves: o.foliage.leaves, twigs: 'bark' }); const p = [], b = new THREE.Box3(); for (const { geo } of fol.leaves) { geo.computeBoundingBox(); b.union(geo.boundingBox); for (let t = 0; t < geo.index.count; t += 3000) { const i = geo.index.getX(t); p.push([geo.attributes.position.getX(i), geo.attributes.position.getY(i), geo.attributes.position.getZ(i)]); } } folR = o.foliage.r;
+  const dens = p.map((a) => ({ c: a, n: p.filter((x) => D(x, a) < folR * folR).length, r: folR / 1.5 })).sort((a, b) => b.n - a.n), pick = []; for (const d of dens) if (pick.every((x) => D(x.c, d.c) > (folR * 1.6) ** 2)) pick.push(d); folC = pick; }
+const chosen = o.foliage ? folC.slice(0, 4) : (() => { const s = folC.slice().sort((a, b) => b.n - a.n); return [0, 2, 5, 9].map((i) => s[Math.min(i, s.length - 1)]); })();
+const atlas = document.createElement('canvas'); atlas.width = atlas.height = 2 * T; const ax = atlas.getContext('2d'); R.setSize(T * SS, T * SS);
+const crop = (geo, c, r) => { const p = geo.attributes.position, ix = geo.index, keep = []; for (let t = 0; t < ix.count; t += 3) { const i = ix.getX(t); if (D([p.getX(i), p.getY(i), p.getZ(i)], c) < r * r) keep.push(i, ix.getX(t + 1), ix.getX(t + 2)); } const g = geo.clone(); g.setIndex(keep); return g; };
+chosen.forEach((k, i) => {
+  const sc = new THREE.Scene(), r = k.r * 1.55; for (const [set, leaf] of [[fol.leaves, true], [fol.twigs, false]]) for (const { geo, mat: m } of set) sc.add(new THREE.Mesh(crop(geo, k.c, leaf ? r : r * 0.85), mat(m, leaf)));
+  sc.add(new THREE.HemisphereLight(0xffffff, 0x9a9c84, 2.6)); const l = new THREE.DirectionalLight(0xffffff, 1.0); l.position.set(0.3, 1, 0.5); sc.add(l);
+  const w = r * 1.02, cam = new THREE.OrthographicCamera(-w, w, w, -w, 0.0001, r * 10), dir = o.foliage ? new THREE.Vector3(1, 0.25, 0.3) : new THREE.Vector3(k.c[0] - mid[0], (k.c[1] - mid[1]) * 0.4, k.c[2] - mid[2]); if (dir.lengthSq() < 1e-8) dir.set(1, 0, 0);
+  cam.position.set(...k.c).addScaledVector(dir.normalize(), r * 4); cam.lookAt(new THREE.Vector3(...k.c)); R.render(sc, cam); ax.imageSmoothingQuality = 'high'; ax.drawImage(R.domElement, (i & 1) * T, (i >> 1) * T, T, T);
+});
+// --- the game tree
+const P = [], N = [], U = [], I = [];
+const m = new THREE.Vector3(), nn = new THREE.Vector3();
+clusters.sort((a, b) => D(a.c, mid) - D(b.c, mid)).forEach((k, i) => {
+  const d = Math.sqrt(D(k.c, mid)) / reach, tile = (i * 7) % 4, s = k.r * 1.55 * o.size, a0 = rnd() * Math.PI, out = new THREE.Vector3(k.c[0] - mid[0], (k.c[1] - mid[1]) * 0.5, k.c[2] - mid[2]).normalize();
+  // Two cards: one looking out of the crown, one across it, both leaning a little.
+  const frames = [[out.x, out.z], [-out.z, out.x]].map(([x, z], j) => { const f = new THREE.Vector3(x, (j ? 0.15 : 0.35) + (rnd() - 0.5) * 0.5, z).normalize(), r = new THREE.Vector3(0, 1, 0).cross(f).normalize(), u = f.clone().cross(r), t = (rnd() - 0.5) * 0.9; return [r.clone().multiplyScalar(Math.cos(t)).addScaledVector(u, Math.sin(t)), u.clone().multiplyScalar(Math.cos(t)).addScaledVector(r, -Math.sin(t))]; });
+  if (o.flat && d > 0.35) frames[0] = [new THREE.Vector3(Math.cos(a0), 0.12, Math.sin(a0)), new THREE.Vector3(-Math.sin(a0), 0.2, Math.cos(a0))];
+  for (const [r, u] of frames) { const b = P.length / 3, fl = rnd() < 0.5; for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+    m.set(...k.c).addScaledVector(r, x * s).addScaledVector(u, y * s * (o.flat ?? 1)); P.push(m.x, m.y, m.z); nn.set(m.x - mid[0], m.y - mid[1] + reach * 0.35, m.z - mid[2]).normalize(); N.push(nn.x, nn.y, nn.z);
+    U.push(((tile & 1) + 0.004 + (((fl ? -x : x) + 1) / 2) * 0.992) / 2, 1 - ((tile >> 1) + 0.004 + ((1 - y) / 2) * 0.992) / 2); }
+    I.push(b, b + 1, b + 2, b, b + 2, b + 3, b, b + 2, b + 1, b, b + 3, b + 2); }
+});
+const parts = { leaves: { P, N, U, I } };
+if (o.trunkTris && src.trunk.length) {
+  const p = [], n = [], u = [], ix = []; for (const { geo } of src.trunk) { const b = p.length / 3; p.push(...[]); const a = geo.attributes; for (let i = 0; i < a.position.count; i++) { p.push(a.position.getX(i), a.position.getY(i), a.position.getZ(i)); n.push(a.normal.getX(i), a.normal.getY(i), a.normal.getZ(i)); u.push(a.uv.getX(i), 1 - a.uv.getY(i)); } for (let i = 0; i < geo.index.count; i++) ix.push(geo.index.getX(i) + b); }
+  const pos = new Float32Array(p), uv = new Float32Array(u); 
+  // Hold a ring of points at the foot so the trunk doesn't shrink to a spike there.
+  const lock = new Uint8Array(pos.length / 3), ring = new Map(); for (let i = 0; i < lock.length; i++) { if (pos[i * 3 + 1] > 0.035) continue; const a = Math.floor(((Math.atan2(pos[i * 3 + 2], pos[i * 3]) / Math.PI + 1) / 2) * 8) % 8, r = Math.hypot(pos[i * 3], pos[i * 3 + 2]) - Math.abs(pos[i * 3 + 1] - 0.012) * 3; if (!ring.has(a) || ring.get(a)[1] < r) ring.set(a, [i, r]); } for (const [i] of ring.values()) { const same = [0, 1, 2].map((k) => pos[i * 3 + k]); for (let j = 0; j < lock.length; j++) if (pos[j * 3] === same[0] && pos[j * 3 + 1] === same[1] && pos[j * 3 + 2] === same[2]) lock[j] = 1; }
+  let [res, err] = MS.simplifyWithAttributes(new Uint32Array(ix), pos, 3, uv, 2, [0.15, 0.15], lock, o.trunkTris * 3, 0.2, ['Prune']);
+  if (res.length > o.trunkTris * 5) [res, err] = MS.simplify(new Uint32Array(ix), pos, 3, o.trunkTris * 3, 1, ['Permissive', 'Prune']);
+  const map = new Map(), t = { P: [], N: [], U: [], I: [] }; for (const i of res) { if (!map.has(i)) { map.set(i, map.size); t.P.push(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]); t.N.push(n[i * 3], n[i * 3 + 1], n[i * 3 + 2]); t.U.push(u[i * 2], u[i * 2 + 1]); } t.I.push(map.get(i)); } parts.trunk = t; console.log(q.get('name'), 'trunk', ix.length / 3, '->', res.length / 3, 'err', err.toFixed(3));
+}
+const bark = document.createElement('canvas'); if (parts.trunk) { const im = src.trunk[0].mat.map.image; bark.width = bark.height = 512; bark.getContext('2d').drawImage(im, 0, 0, 512, 512); }
+window.result = { atlas: atlas.toDataURL('image/png'), bark: parts.trunk ? bark.toDataURL('image/png') : null, parts, reach, clusters: clusters.length };
+/** Second step, once the atlas has been colour-corrected: the far picture. */
+window.far = async (atlasUrl, barkUrl, W, HH) => {
+  const load = async (u) => { const t = await new THREE.TextureLoader().loadAsync(u); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 16; return t; };
+  const sc = new THREE.Scene(), b = new THREE.Box3(), geo = (t) => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(t.P, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(t.N, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(t.U, 2)); g.setIndex(t.I); g.computeBoundingBox(); b.union(g.boundingBox); return g; };
+  for (const [k, u] of [['leaves', atlasUrl], ['trunk', barkUrl]]) if (parts[k]) { const map = await load(u), x = new THREE.Mesh(geo(parts[k]), new THREE.MeshLambertMaterial({ map, alphaTest: k === 'leaves' ? 0.4 : 0 })); x.castShadow = x.receiveShadow = true; x.customDepthMaterial = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: k === 'leaves' ? map : null, alphaTest: k === 'leaves' ? 0.4 : 0 }); sc.add(x); }
+  const half = Math.max(-b.min.x, b.max.x, -b.min.z, b.max.z), top = b.max.y; R.setSize(W * 2, HH * 2); R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFSoftShadowMap; sc.add(new THREE.HemisphereLight(0xffffff, 0x99a080, 2.5)); const sun = new THREE.DirectionalLight(0xffffff, 1.5); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); Object.assign(sun.shadow.camera, { left: -1, right: 1, top: 1, bottom: -1, near: 0.01, far: 8 }); sun.shadow.normalBias = 0.02; sun.shadow.bias = -0.002; sun.target.position.set(0, 0.5, 0); sc.add(sun, sun.target);
+  const c = document.createElement('canvas'); c.width = W * 2; c.height = HH; const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; [0, Math.PI / 2].forEach((a, i) => { const d = new THREE.Vector3(Math.sin(a), 0, Math.cos(a)), cam = new THREE.OrthographicCamera(-half, half, top / 2, -top / 2, 0.01, 20); cam.position.set(0, top / 2, 0).addScaledVector(d, 5); cam.lookAt(0, top / 2, 0); sun.position.set(0, 3.5, 0).addScaledVector(d, 1.6); R.render(sc, cam); x.drawImage(R.domElement, i * W, 0, W, HH); });
+  return { png: c.toDataURL('image/png'), aspect: (half * 2) / top, top };
+};
+window.ready = true;
 </script>

@@ -3,8 +3,17 @@ import assert from 'node:assert/strict';
 import { buildTrack, resample, roadStyle } from '../src/core/builder.js';
 import { readKn5, writeKn5 } from '../src/core/kn5.js';
 import { MATERIALS, packageTrack, slugify } from '../src/core/acpack.js';
+import { readFileSync } from 'node:fs';
+import { addBuilding } from '../src/core/buildings.js';
+import { encodeDDSDXT5 } from '../src/core/dxt.js';
+import { RELIEF } from '../src/core/facades.js';
+import { MeshSet } from '../src/core/mesh.js';
+import { parseModels, stampModel } from '../src/core/models.js';
 import { Dem, decodeTerrarium, tilesForBox } from '../src/core/dem.js';
 import { makeProjection } from '../src/core/geo.js';
+
+const bin = readFileSync(new URL('../public/models/models.bin', import.meta.url));
+const models = parseModels(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.length));
 
 // Rolling hills around a point in the Pyrenees.
 const LAT = 42.5, LON = 1.5;
@@ -67,7 +76,7 @@ test('terrarium decoding', () => {
 
 test('road mode builds a drivable corridor with spawns', () => {
   const route = [ll(-400, 0), ll(0, 10), ll(400, -20)];
-  const t = buildTrack({ route, dem: hills, osm }, { corridor: 120, terrainCell: 6 });
+  const t = buildTrack({ route, dem: hills, osm, models }, { corridor: 120, terrainCell: 6 });
   assert.ok(t.stats.mainKm > 0.75 && t.stats.mainKm < 0.85, 'route length ' + t.stats.mainKm);
   const surfaces = new Set(t.meshes.map((m) => m.surface));
   for (const s of ['ROAD', 'GRASS', 'DIRT']) assert.ok(surfaces.has(s), 'has ' + s);
@@ -332,7 +341,7 @@ test('terrain never covers the road, even across a 60% side slope', () => {
 test('houses get pitched roofs; buildings and trees sit on the terrain mesh', () => {
   const [n, w] = ll(-200, -200), [s, e] = ll(200, 200);
   const house = { id: 77, tags: { building: 'house' }, pts: [ll(40, 60), ll(52, 60), ll(52, 68), ll(40, 68), ll(40, 60)] };
-  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, osm: { ...osm, buildings: [house] } }, { start: ll(0, 50) });
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, osm: { ...osm, buildings: [house] }, models }, { start: ll(0, 50) });
   const roof = t.meshes.find((m) => m.material === 'roof_tiles');
   assert.ok(roof, 'tiled pitched roof');
   const ys = [];
@@ -431,7 +440,7 @@ test('towns get pavements cut at junctions; drops get guardrails', () => {
     forests: [], trees: [],
   };
   const [n, w] = ll(-180, -180), [s, e] = ll(180, 180);
-  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: { heightAt: () => 0 }, osm: town }, { trees: false });
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: { heightAt: () => 0 }, osm: town, models }, { trees: false });
   const walk = t.meshes.filter((m) => m.material === 'sidewalk');
   assert.ok(walk.length && t.stats.sidewalks >= 4, 'pavements: ' + t.stats.sidewalks);
   assert.ok(t.stats.lamps > 5, 'lamps ' + t.stats.lamps);
@@ -478,6 +487,11 @@ test('Spanish Cadastre building parts are parsed and only fill OSM gaps', async 
   const again = await fetchCatastroGaps({ box }, osmB, { retryMs: 1, fetchImpl: async () => { if (n++ === 0) throw new TypeError('Failed to fetch'); return { ok: true, text: async () => xml }; } });
   assert.equal(again.failed, 0);
   assert.equal(again.buildings.length, out.buildings.length);
+  // A service that refuses everything is left alone soon, and the gap is reported.
+  let refused = 0;
+  const down = await fetchCatastroGaps({ box: { south: 41.3, west: 1.8, north: 41.33, east: 1.84 } }, [], { retryMs: 1, fetchImpl: async () => { refused++; return { ok: false, status: 403 }; } });
+  assert.ok(refused <= 16, 'requests ' + refused);
+  assert.equal(down.failed, down.cells);
 });
 
 test('roads meet at junctions: same height where they overlap, no gaps', async () => {
@@ -577,4 +591,73 @@ test('the land goes on past the selection, just below the track', () => {
     for (let i = 0; i < m.positions.length; i += 3) reach = Math.max(reach, Math.abs(m.positions[i]));
   }
   assert.ok(reach > 8000, 'reaches the horizon: ' + reach);
+});
+
+test('3D models: library parses, stamps upright, and every material can be exported', () => {
+  assert.ok(Object.keys(models).length > 40);
+  for (const [name, parts] of Object.entries(models)) for (const p of parts) {
+    assert.ok(MATERIALS[p.material], `${name}: no material ${p.material}`);
+    assert.ok(p.I.length % 3 === 0 && Math.max(...p.I) < p.P.length / 3, name);
+    assert.ok([...p.P, ...p.N, ...p.U].every(Number.isFinite), name);
+  }
+  const set = new MeshSet();
+  stampModel(set, models.car_suv_0, '0,0', 100, 5, -50, Math.PI / 2);
+  const [m] = set.finish();
+  let front = -Infinity, low = Infinity;
+  for (let i = 0; i < m.positions.length; i += 3) { front = Math.max(front, m.positions[i] - 100); low = Math.min(low, m.positions[i + 1]); }
+  assert.ok(front > 2.1 && front < 2.3, 'a quarter turn points the car east: ' + front);
+  assert.ok(low >= 4.99, 'stands on the ground');
+});
+
+test('window relief: holes stay inside their bay and the wall is closed around them', () => {
+  for (const [name, { floor, cells }] of Object.entries(RELIEF)) for (const c of cells.flat()) {
+    if (c.hole) { const [x0, x1, y0, y1, d] = c.hole; assert.ok(x0 > 0 && x1 < 3.6 && x0 < x1 && y0 >= 0 && y1 < floor && y0 < y1 && d > 0, name); }
+  }
+  const set = new MeshSet(), square = [[0, 0], [20, 0], [20, 12], [0, 12]];
+  const windows = { balconies: 0, windows: 500, reach: 42 };
+  addBuilding({ outer: square, tags: { building: 'apartments', height: '16' }, seed: 0.3, meshes: set, heightAt: () => 0, photoChunks: new Map(), triUp: (b, ...t) => b.tri(...t), chunkOf: () => '0,0', roadDistance: (x, z) => Math.max(0, z + 4), budget: windows, models });
+  assert.ok(windows.windows < 500, 'some windows got depth');
+  const list = set.finish(), panes = list.filter((m) => /_in$/.test(m.material));
+  assert.ok(panes.length, 'panes are a separate, reflective material');
+  // Panes sit behind the wall they belong to, and the back of the building (z = 12) has none.
+  for (const m of panes) for (let i = 0; i < m.positions.length; i += 3) {
+    const x = m.positions[i], z = m.positions[i + 2], depth = Math.min(x, 20 - x, z);
+    assert.ok(depth > 0.02 && 12 - z > 0.45, `pane at ${x}, ${z}`);
+  }
+  // Frame + pane area = wall area on that side (seen from the front nothing is missing).
+  const flat = (ms) => ms.reduce((s, m) => { for (let i = 0; i < m.indices.length; i += 3) { const [a, b, c] = [0, 1, 2].map((k) => m.indices[i + k] * 3), P = m.positions; if (P[a + 2] > 0.6 || P[b + 2] > 0.6 || P[c + 2] > 0.6 || P[a + 2] < -0.001) continue; s += Math.abs((P[b] - P[a]) * (P[c + 1] - P[a + 1]) - (P[c] - P[a]) * (P[b + 1] - P[a + 1])) / 2; } return s; }, 0);
+  const walls = list.filter((m) => m.surface === 'WALL' && /^(fac|gnd)_/.test(m.material)), height = Math.max(...walls.flatMap((m) => [...m.positions].filter((_, i) => i % 3 === 1))) - Math.min(...walls.flatMap((m) => [...m.positions].filter((_, i) => i % 3 === 1)));
+  assert.ok(Math.abs(flat(walls) - 20 * height) < 0.5, `${flat(walls)} vs ${20 * height}`);
+});
+
+test('streets get parked cars, signs and lamps, never on another road or on the grid', () => {
+  const [s, w] = ll(-300, 300), [n, e] = ll(300, -300);
+  const houses = Array.from({ length: 30 }, (_, k) => { const x = -290 + k * 20, z = k % 2 ? 9 : -9, d = z > 0 ? 10 : -10; return { id: 900 + k, tags: { building: 'apartments' }, pts: [ll(x, z), ll(x + 18, z), ll(x + 18, z + d), ll(x, z + d), ll(x, z)] }; });
+  const input = { box: { south: s, west: w, north: n, east: e }, dem: { heightAt: () => 0 }, models, osm: { roads: [{ id: 1, tags: { highway: 'residential', width: '9' }, pts: [ll(-300, 0), ll(300, 0)] }, { id: 2, tags: { highway: 'secondary' }, pts: [ll(0, -300), ll(0, 300)] }], buildings: houses, forests: [], trees: [] } };
+  const t = buildTrack(input, { trees: false, start: ll(-150, 0) });
+  assert.ok(t.stats.cars > 5, 'cars ' + t.stats.cars);
+  assert.ok(t.stats.lamps > 5 && t.stats.signs > 0);
+  const boxes = t.meshes.filter((m) => m.hidden);
+  assert.ok(boxes.length && boxes.every((m) => m.surface === 'WALL'));
+  for (const m of boxes) for (let i = 0; i < m.positions.length; i += 24 * 1) {
+    const x = m.positions[i], z = m.positions[i + 2];
+    assert.ok(Math.abs(x) > 3.4, 'no car across the main road');
+    for (const g of t.spawns.grid) assert.ok(Math.hypot(g[12] - x, g[14] - z) > 3, 'grid is clear');
+  }
+  const bare = buildTrack(input, { trees: false, props: false, start: ll(-150, 0) });
+  assert.equal(bare.stats.cars, 0);
+  assert.ok(!bare.meshes.some((m) => /^(car_|signs|tuft)/.test(m.material)));
+});
+
+test('DXT5 keeps colour and smooth alpha', () => {
+  const w = 8, h = 8, px = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) px.set([200, 100, 40, (i % 8) * 36], i * 4);
+  const dds = encodeDDSDXT5(px, w, h);
+  assert.equal(String.fromCharCode(...dds.subarray(84, 88)), 'DXT5');
+  assert.equal(dds.length, 128 + 16 * (4 + 1 + 1 + 1));
+  // First block: alpha 0..108 across the row, decoded by hand.
+  const a0 = dds[128], a1 = dds[129], pal = [a0, a1, ...Array.from({ length: 6 }, (_, k) => ((6 - k) * a0 + (k + 1) * a1) / 7)];
+  let bits = 0n;
+  for (let i = 5; i >= 0; i--) bits = (bits << 8n) | BigInt(dds[130 + i]);
+  for (let i = 0; i < 16; i++) assert.ok(Math.abs(pal[Number((bits >> BigInt(3 * i)) & 7n)] - (i % 4) * 36) < 9);
 });

@@ -1,0 +1,10 @@
+{
+  "cabinet": { "src": "utility_box_02", "tris": 380 },
+  "aircon": { "src": "exterior_aircon_unit", "nodes": "^exterior_aircon_unit$", "tris": 130 },
+  "planter": { "src": "planter_box_02", "tris": 380 },
+  "planter_b": { "src": "planter_box_01", "tris": 380 },
+  "rock_a": { "src": "namaqualand_boulder_04", "tris": 190, "unit": true },
+  "rock_b": { "src": "namaqualand_boulder_05", "tris": 190, "unit": true },
+  "rock_c": { "src": "rock_07", "tris": 170, "unit": true },
+  "rock_d": { "src": "rock_09", "tris": 170, "unit": true }
+}

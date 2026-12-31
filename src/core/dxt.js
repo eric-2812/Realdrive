@@ -1,6 +1,8 @@
 // DXT1 (BC1) texture compression and DDS container, for aerial photos.
 // 4 bits per pixel: an RGBA photo shrinks 8x, which keeps large tracks loadable.
 
+import { mipmaps } from './dds.js';
+
 function to565(r, g, b) {
   return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
 }
@@ -85,6 +87,39 @@ export function encodeDDSDXT1(rgba, width, height) {
     w = Math.max(1, w >> 1);
     h = Math.max(1, h >> 1);
   }
+  return container(levels, width, height, 'DXT1');
+}
+
+/** DDS file with DXT5 data (colour plus smooth alpha) for see-through textures. */
+export function encodeDDSDXT5(rgba, width, height, opts = {}) {
+  const levels = mipmaps(rgba, width, height, opts.cutout).map(({ w, h, data }) => {
+    const colour = compressDXT1(data, w, h), n = colour.length / 8, out = new Uint8Array(n * 16), bw = Math.max(1, Math.ceil(w / 4));
+    for (let k = 0; k < n; k++) {
+      const bx = (k % bw) * 4, by = Math.floor(k / bw) * 4, a = new Uint8Array(16);
+      let lo = 255, hi = 0;
+      for (let i = 0; i < 16; i++) {
+        a[i] = data[(Math.min(h - 1, by + (i >> 2)) * w + Math.min(w - 1, bx + (i & 3))) * 4 + 3];
+        lo = Math.min(lo, a[i]); hi = Math.max(hi, a[i]);
+      }
+      const o = k * 16;
+      out[o] = hi; out[o + 1] = lo;
+      if (hi > lo) {
+        // Eight levels from hi (index 0) to lo (index 1); 2-7 lie in between.
+        let bits = 0n;
+        for (let i = 15; i >= 0; i--) {
+          const t = Math.round(((hi - a[i]) * 7) / (hi - lo));
+          bits = (bits << 3n) | BigInt(t === 0 ? 0 : t === 7 ? 1 : t + 1);
+        }
+        for (let i = 0; i < 6; i++) out[o + 2 + i] = Number((bits >> BigInt(8 * i)) & 255n);
+      }
+      out.set(colour.subarray(k * 8, k * 8 + 8), o + 8);
+    }
+    return out;
+  });
+  return container(levels, width, height, 'DXT5');
+}
+
+function container(levels, width, height, fourcc) {
   const body = levels.reduce((s, l) => s + l.length, 0);
   const out = new Uint8Array(128 + body);
   const v = new DataView(out.buffer);
@@ -97,7 +132,7 @@ export function encodeDDSDXT1(rgba, width, height) {
   v.setUint32(28, levels.length, true);
   v.setUint32(76, 32, true);
   v.setUint32(80, 0x4, true); // fourcc
-  out.set([0x44, 0x58, 0x54, 0x31], 84); // "DXT1"
+  for (let i = 0; i < 4; i++) out[84 + i] = fourcc.charCodeAt(i);
   v.setUint32(108, 0x1000 | 0x400000 | 0x8, true);
   let p = 128;
   for (const l of levels) {

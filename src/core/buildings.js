@@ -4,6 +4,8 @@
 
 import { ShapeUtils, Vector2 } from 'three';
 import { CHUNK } from './constants.js';
+import { RELIEF } from './facades.js';
+import { stampModel } from './models.js';
 
 const FLOOR = 3.2; // metres per upper floor (one texture repeat vertically)
 const GROUND = 4; // ground floor height when it has its own facade
@@ -103,6 +105,62 @@ function prism(b, x, z, tx, tz, nx, nz, a0, a1, y0, y1, o0, o1) {
   quad(b, [P(a0, y0, o0), P(a1, y0, o0), P(a1, y0, o1), P(a0, y0, o1)], [0, -1, 0], uv(a1 - a0, o1 - o0));
 }
 
+/**
+ * One storey of a wall seen up close: every window and door really set back in the wall,
+ * with its reveals, and sills, shutters and shop signs standing out of it. The pictures
+ * are the same as on a flat wall, cut along the depth data that was baked with them.
+ * w: {x, z, tx, tz, nx, nz, bays, bw (bay width), first (bay of the texture)}.
+ */
+function reliefStorey(meshes, ck, mat, w, y0, h, row, bumps) {
+  const { floor, cells } = RELIEF[mat], rows = cells.length, sx = w.bw / BAY, sy = h / floor;
+  const line = cells[((row % rows) + rows) % rows], IN = mat + '_in';
+  const reveal = [0.004, 0.02]; // a strip of plain wall in every facade picture
+  let windows = 0;
+  for (let k = 0; k < w.bays; k++) {
+    const { hole, bumps: out } = line[(w.first + k) % 4], a0 = k * w.bw;
+    const P = (x, y, o) => [w.x + w.tx * (a0 + x * sx) + w.nx * o, y0 + y * sy, w.z + w.tz * (a0 + x * sx) + w.nz * o];
+    const T = (x, y) => [(w.first + k + x / BAY) / 4, (row + y / floor) / rows];
+    const b = meshes.reserve(hole || mat !== 'fac_office' ? mat : IN, 'WALL', ck, 64), put = (x, y, o = 0) => b.vertex(...P(x, y, o), ...T(x, y));
+    const outer = [put(0, 0), put(BAY, 0), put(BAY, floor), put(0, floor)];
+    if (!hole) {
+      b.tri(outer[0], outer[1], outer[2]); b.tri(outer[0], outer[2], outer[3]);
+    } else {
+      const [x0, x1, , top, d] = hole, bot = hole[2], q = [[x0, bot], [x1, bot], [x1, top], [x0, top]], inn = q.map(([x, y]) => put(x, y));
+      for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; b.tri(outer[i], outer[j], inn[j]); b.tri(outer[i], inn[j], inn[i]); }
+      const pane = meshes.reserve(IN, 'WALL', ck, 4), v = q.map(([x, y]) => pane.vertex(...P(x, y, -d), ...T(x, y)));
+      pane.tri(v[0], v[1], v[2]); pane.tri(v[0], v[2], v[3]);
+      const inward = [[0, 1, 0], [-w.tx, 0, -w.tz], [0, -1, 0], [w.tx, 0, w.tz]];
+      for (let i = 0; i < 4; i++) {
+        const j = (i + 1) % 4, l = T(0, bot)[1], m = T(0, top)[1];
+        quad(b, [P(...q[i], 0), P(...q[j], 0), P(...q[j], -d), P(...q[i], -d)], inward[i], [[reveal[1], l], [reveal[1], m], [reveal[0], m], [reveal[0], l]]);
+      }
+      windows++;
+    }
+    if (!bumps) continue;
+    for (const [x0, x1, bot, top, d] of out) {
+      const c = meshes.reserve(mat, null, ck, 24), e = 0.02, mx = Math.min(x1 - e, x0 + e), my = Math.min(top - e / 2, bot + e / 2);
+      quad(c, [P(x0, bot, d), P(x1, bot, d), P(x1, top, d), P(x0, top, d)], [w.nx, 0, w.nz], [T(x0, bot), T(x1, bot), T(x1, top), T(x0, top)]);
+      quad(c, [P(x0, top, 0), P(x1, top, 0), P(x1, top, d), P(x0, top, d)], [0, 1, 0], [T(x0, my), T(x1, my), T(x1, my), T(x0, my)]);
+      quad(c, [P(x0, bot, 0), P(x1, bot, 0), P(x1, bot, d), P(x0, bot, d)], [0, -1, 0], [T(x0, my), T(x1, my), T(x1, my), T(x0, my)]);
+      if (x0 > 0.01) quad(c, [P(x0, bot, 0), P(x0, bot, d), P(x0, top, d), P(x0, top, 0)], [-w.tx, 0, -w.tz], [T(mx, bot), T(mx, bot), T(mx, top), T(mx, top)]);
+      if (x1 < BAY - 0.01) quad(c, [P(x1, bot, 0), P(x1, bot, d), P(x1, top, d), P(x1, top, 0)], [w.tx, 0, w.tz], [T(x1 - e, bot), T(x1 - e, bot), T(x1 - e, top), T(x1 - e, top)]);
+    }
+  }
+  return windows;
+}
+
+/** Shops on the ground floor? */
+const hasShops = (groundH, style) => groundH > 0 && style.ground === 'gnd_shop';
+
+/** Canvas awning over a shop window: slope, front flap and the two cheeks. */
+function awning(meshes, ck, w, a0, a1, y, tone) {
+  const b = meshes.reserve('awning', null, ck, 40), D = 1.05, drop = 0.42, flap = 0.2, P = (a, h, o) => [w.x + w.tx * a + w.nx * o, h, w.z + w.tz * a + w.nz * o];
+  const u0 = tone / 4 + 0.004, U = (a) => u0 + (((a - a0) / (a1 - a0)) * 0.242);
+  const both = (p, dir, uv) => { quad(b, p, dir, uv); quad(b, p, dir.map((c) => -c), uv); };
+  both([P(a0, y - drop, D), P(a1, y - drop, D), P(a1, y, 0.03), P(a0, y, 0.03)], [w.nx * 0.4, 1, w.nz * 0.4], [[U(a0), 0.2], [U(a1), 0.2], [U(a1), 1], [U(a0), 1]]);
+  both([P(a0, y - drop - flap, D), P(a1, y - drop - flap, D), P(a1, y - drop, D), P(a0, y - drop, D)], [w.nx, 0, w.nz], [[U(a0), 0.02], [U(a1), 0.02], [U(a1), 0.18], [U(a0), 0.18]]);
+}
+
 // ---------------------------------------------------------------------------------
 
 /**
@@ -156,7 +214,7 @@ function roofShape(tags, style, poly, seed) {
  * Add one building. `outer` and `holes` are footprint rings in local XZ.
  * Returns false if the building was skipped.
  */
-export function addBuilding({ outer, holes = [], tags = {}, seed, meshes, heightAt, photo, photoChunks, triUp, chunkOf, roadDistance = () => 0, budget = { balconies: 0 } }) {
+export function addBuilding({ outer, holes = [], tags = {}, seed, meshes, heightAt, photo, photoChunks, triUp, chunkOf, roadDistance = () => 0, budget = { balconies: 0 }, models = {} }) {
   let poly = clean(outer);
   if (poly.length < 3) return false;
   let a = area(poly);
@@ -203,16 +261,28 @@ export function addBuilding({ outer, holes = [], tags = {}, seed, meshes, height
   const bands = [];
   bands.push({ mat: 'concrete', y0: base, y1: plinthTop, plinth: true });
   if (groundH) bands.push({ mat: style.ground, y0: plinthTop, y1: plinthTop + groundH, v0: 0, v1: 1 });
-  bands.push({ mat: style.upper, y0: plinthTop + groundH, y1: eave, v0: v0 / style.rows, v1: (v0 + floors) / style.rows });
+  bands.push({ mat: style.upper, floors, row: v0, y0: plinthTop + groundH, y1: eave, v0: v0 / style.rows, v1: (v0 + floors) / style.rows });
   if (parapet) bands.push({ mat: 'concrete', y0: eave, y1: eave + parapet, plinth: true });
-  let bay0 = 0;
+  let bay0 = 0, near = false;
   for (const ring of [poly, ...inner]) {
     for (let i = 0; i < ring.length; i++) {
       const [x1, z1] = ring[i], [x2, z2] = ring[(i + 1) % ring.length];
       const len = Math.hypot(x2 - x1, z2 - z1);
       const bays = Math.max(1, Math.round(len / BAY));
       const blank = len < 2; // too narrow for a window
+      const nx = -(z2 - z1) / (len || 1), nz = (x2 - x1) / (len || 1), tx = (x2 - x1) / (len || 1), tz = (z2 - z1) / (len || 1); // outward, along
+      const mx = (x1 + x2) / 2, mz = (z1 + z2) / 2;
+      // Walls that face a road nearby get real depth (see reliefStorey).
+      const front = budget.windows > 0 ? roadDistance(mx + nx * 2, mz + nz * 2) : Infinity;
+      const close = !blank && front < budget.reach && front < roadDistance(mx, mz) + 0.4;
+      const w = { x: x1, z: z1, tx, tz, nx, nz, bays, bw: len / bays, first: u0 + bay0 };
+      near ||= close;
       for (const band of bands) {
+        if (close && !band.plinth) {
+          const n = band.floors || 1, h = (band.y1 - band.y0) / n;
+          for (let f = 0; f < n; f++) budget.windows -= reliefStorey(meshes, ck, band.mat, w, band.y0 + f * h, h, (band.row || 0) + f, front < 17);
+          continue;
+        }
         const wb = meshes.reserve(band.mat, 'WALL', ck, 4);
         // Whole windows on every wall; the texture's first 2.5 % is plain wall.
         const [u1, u2] = band.plinth ? [0, len / 2] : blank ? [0.002, 0.022] : [(u0 + bay0) / 4, (u0 + bay0 + bays) / 4];
@@ -225,15 +295,25 @@ export function addBuilding({ outer, holes = [], tags = {}, seed, meshes, height
         wb.tri(p0, p2, p3);
       }
       if (len > 0.5) {
-        const nx = -(z2 - z1) / len, nz = (x2 - x1) / len; // outward
-        const tx = (x2 - x1) / len, tz = (z2 - z1) / len;
         const slab = (mat, a0, a1, y0, y1, out, back = 0) => prism(meshes.reserve(mat, null, ck, 24), x1, z1, tx, tz, nx, nz, a0, a1, y0, y1, -back, out);
         if (flat && !style.house) {
           slab('concrete', -0.12, len + 0.12, eave - 0.12, eave + 0.12, 0.3); // cornice
           slab('concrete', -0.03, len + 0.03, eave + parapet, eave + parapet + 0.07, 0.07, 0.3); // coping
         }
+        if (close && len > 4 && plinthTop + 1 < eave) {
+          // Rainwater pipe, awnings over some shops and air conditioners by some windows.
+          slab('lamp', 0.12, 0.21, base + 0.4, eave - 0.1, 0.1, 0);
+          if (hasShops(groundH, style) && front < 26) for (let k = 0; k < bays; k++) {
+            if (((s4 >> 3) + k * 5) % 7 < 3) { const g = RELIEF.gnd_shop.cells[0][(u0 + bay0 + k) % 4].hole; if (g) awning(meshes, ck, w, (k + g[0] / BAY) * w.bw - 0.08, (k + g[1] / BAY) * w.bw + 0.08, plinthTop + g[3] - 0.02, (s4 >> 5) & 3); }
+          }
+          if (models.aircon && !style.house && front < 24 && /fac_(res|brick)/.test(style.upper)) for (let f = 0; f < floors; f++) for (let k = 0; k < bays; k++) {
+            const r = (s4 * 7 + bay0 * 13 + k * 31 + f * 57) % 19, y = plinthTop + groundH + f * style.floor;
+            if (r > 1 || (style.balconies && ((k * 7 + s4) % 5) !== 0) || y < gMax + 2) continue;
+            const c = (k + 0.06) * w.bw + 0.3; // on the pier between two windows
+            stampModel(meshes, models.aircon, ck, x1 + tx * c + nx * 0.2, y + 0.9, z1 + tz * c + nz * 0.2, Math.atan2(nx, nz), 0.85);
+          }
+        }
         // Real balconies on street fronts close enough to be seen in profile.
-        const mx = (x1 + x2) / 2, mz = (z1 + z2) / 2;
         if (style.balconies && !blank && budget.balconies > 0 && roadDistance(mx + nx * 2, mz + nz * 2) < 14) {
           const bw = len / bays;
           for (let f = 0; f < floors; f++) {
@@ -303,6 +383,9 @@ export function addBuilding({ outer, holes = [], tags = {}, seed, meshes, height
       }
     // One soffit under the whole roof, so footprints that don't fill it show no gaps.
     quad(eb, [c1, c2, c3, c4].map(([x, , z]) => [x, eaveY - 0.14, z]), [0, -1, 0], [[0, 0], [box.L / 2, 0], [box.L / 2, box.S / 2], [0, box.S / 2]]);
+    // Gutters along the eaves of the roofs seen from a road.
+    if (near) for (const [p, q, n] of edges) { const l = Math.hypot(q[0] - p[0], q[2] - p[2]) || 1; prism(meshes.reserve('lamp', null, ck, 24), p[0], p[2], (q[0] - p[0]) / l, (q[2] - p[2]) / l, n[0], n[1], 0, l, eaveY - 0.12, eaveY - 0.01, 0, 0.11); }
+    if (near && models.aerial && style.house && seed < 0.6) { const [px, , pz] = P(ridgeHalf * (seed - 0.2), 0, 0); stampModel(meshes, models.aerial, ck, px, ridgeY - 0.1, pz, seed * 40); }
     // A chimney on most houses.
     if (style.house && box.L > 3 && seed > 0.25) {
       const [px, , pz] = P(ridgeHalf * (seed - 0.6), box.S * 0.3, 0), cy = ridgeY + 0.5;
@@ -351,6 +434,10 @@ export function addBuilding({ outer, holes = [], tags = {}, seed, meshes, height
   for (const [x, z] of all) rv(x, top, z);
   for (const [i0, i1, i2] of faces) triUp(rb, first + i0, first + i1, first + i2);
   // The stair head that sticks out of the roof of most blocks of flats.
+  if (near && models.aerial && !style.house) for (let k = 0; k < Math.min(3, poly.length); k++) {
+    const [px, pz] = poly[(k * 2) % poly.length], cx = all.reduce((s, p) => s + p[0], 0) / all.length, cz = all.reduce((s, p) => s + p[1], 0) / all.length, t = 0.22 + ((seed * (k + 3) * 17) % 1) * 0.2;
+    stampModel(meshes, models.aerial, ck, px + (cx - px) * t, eave, pz + (cz - pz) * t, seed * 40 + k * 0.4, 1.15);
+  }
   if (!style.house && floors >= 3 && a > 130 && !inner.length) {
     const o = orientedBox(poly);
     if (o && o.S > 4 && a / o.area > 0.75) {

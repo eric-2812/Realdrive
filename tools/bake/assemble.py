@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Turns the baked images and CC0 photos into the small web textures in public/tex.
-usage: assemble.py <photos dir> <baked dir> <out dir>"""
+usage: assemble.py <photos dir> <baked dir> <out dir> [pictures [name ...]]   (pictures: only the baked ones, quicker)"""
 import sys, os, json, glob
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -21,16 +21,20 @@ for f in glob.glob(f'{B}/*_color.png'):
     if os.path.exists(f'{O}/{n}.webp') and os.path.getmtime(f'{O}/{n}.webp') > os.path.getmtime(f): continue
     save(n, Image.open(f).convert('RGB'), 80)
     if n in KEEP_NORMALS: save(n + '_n', Image.open(f'{B}/{n}_normal.png').convert('RGB'), 80)
-meta = {}
-for f in sorted(glob.glob(f'{B}/tree_*.png') + glob.glob(f'{B}/bush.png')):
-    n = os.path.basename(f)[:-4]; a = np.asarray(Image.open(f).convert('RGBA'), np.float32); al = a[..., 3:] / 255; c = a[..., :3]
-    if n == 'tree_pine': c = 255 * (c / 255) ** .62 * np.array([.86, .93, .66], np.float32)  # needles came out nearly black
-    # bleed leaf colour into the transparent area so edges don't get dark halos in mipmaps
-    c = lum(c)[..., None] + (c - lum(c)[..., None]) * .74; c = c * np.array([.97, 1.0, 1.04], np.float32)  # less olive
-    num, den = c * al, al.copy()
-    for s in (2, 6, 20, 60): w = np.stack([G(num[..., k], s) for k in range(3)], -1); d = G(den[..., 0], s)[..., None]; c = np.where(al > .5, c, np.where(d > 1e-3, w / np.maximum(d, 1e-3), c)); num = np.where(d > 1e-3, c, 0); den = np.where(d > 1e-3, 1, 0).astype(np.float32); al = np.maximum(al, (d > 1e-3) * .51)
-    save(n, Image.fromarray(np.dstack([np.clip(c, 0, 255), a[..., 3]]).astype(np.uint8), 'RGBA'), 84); meta[n] = json.load(open(f[:-3] + 'json'))
-print('tree aspects (for src/core/vegetation.js):', {k: round(v['aspect'], 2) for k, v in meta.items()})
+def tone(i, sat, mul):
+    a = np.asarray(i, np.float32); c = a[..., :3]; l = (c @ np.array([.3, .59, .11], np.float32))[..., None]
+    return Image.fromarray(np.dstack([((l + (c - l) * sat) * np.array(mul, np.float32)).clip(0, 255), a[..., 3:]]).astype(np.uint8), i.mode)
+# pictures already finished by paint.cjs and trees.cjs: leaves, bark, far trees, cars, signs, props
+for f in sorted(sum([glob.glob(f'{B}/{k}*.png') for k in ('leaf_', 'bark_', 'tree_', 'bush', 'car_', 'prop_', 'street', 'signs', 'tuft', 'manhole')], [])):
+    n = os.path.basename(f)[:-4]
+    if sys.argv[5:] and n not in sys.argv[5:]: continue
+    i = Image.open(f); cut = n.startswith(('leaf_', 'tree_', 'bush', 'signs', 'tuft', 'manhole')); size = 512 if n.startswith(('bark_', 'prop_')) else None
+    i = i.convert('RGBA' if cut else 'RGB')
+    if size and i.width > size: i = i.resize((size, size), Image.LANCZOS)
+    if n.startswith('prop_rock'): i = tone(i, 0.2, (1.05, 1.02, 0.96))   # boulders came very orange
+    if n == 'tuft': i = tone(i, 0.95, (0.66, 0.78, 0.6))
+    save(n, i, 84)
+if 'pictures' in sys.argv: sys.exit()
 # --- ground detail: multiplied over the aerial photo, so average is mid grey ----------
 def detail(n, src, contrast, chroma=.35, s=512):
     a = photo(src, s); low = np.stack([G(a[..., k], s / 16, mode='wrap') for k in range(3)], -1); r = a / np.maximum(low, 8); l = lum(r)[..., None]; r = (1 + (l - 1) * contrast) * (1 + (r / np.maximum(l, .05) - 1) * chroma); r *= 1 / r.mean(); save(n, 127.5 * r, 80)

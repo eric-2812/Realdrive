@@ -1,0 +1,13 @@
+<!doctype html><meta charset=utf-8><title>Car painter</title><canvas id=c></canvas>
+<script type=module>
+import * as THREE from '/node_modules/three/build/three.module.js';
+import { RoomEnvironment } from '/node_modules/three/examples/jsm/environments/RoomEnvironment.js';
+import { CARS, carMesh, paintCar } from './cars.js';
+/** Texture of a model: four colours in a 2048 px square. */
+window.paint = (name) => { const c = document.createElement('canvas'); c.width = c.height = 2048; const x = c.getContext('2d'); CARS[name].colors.forEach((col, i) => { x.save(); x.translate((i & 1) * 1024, (i >> 1) * 1024); x.beginPath(); x.rect(0, 0, 1024, 1024); x.clip(); paintCar(x, CARS[name], col); x.restore(); }); return c; };
+/** Turntable picture, to judge the shape. */
+window.look = () => { const R = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); R.setSize(1600, 1300); R.toneMapping = THREE.ACESFilmicToneMapping; const sc = new THREE.Scene(); sc.background = new THREE.Color(0xaebccb); const pm = new THREE.PMREMGenerator(R); sc.environment = pm.fromScene(new RoomEnvironment(), 0.03).texture; sc.environmentIntensity = 0.5; const sun = new THREE.DirectionalLight(0xffffff, 2.6); sun.position.set(5, 9, 6); sun.castShadow = true; sun.shadow.mapSize.set(4096, 4096); Object.assign(sun.shadow.camera, { left: -12, right: 12, top: 12, bottom: -12 }); R.shadowMap.enabled = true; sc.add(sun); const fl = new THREE.Mesh(new THREE.PlaneGeometry(60, 60).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x77787a })); fl.receiveShadow = true; sc.add(fl); let tris = [];
+  Object.keys(CARS).forEach((n, r) => { const m = carMesh(CARS[n]), t = new THREE.CanvasTexture(window.paint(n)); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 16; tris.push([n, m.I.length / 3, m.P.length / 3]); [0.7, 2.3, 4.2].forEach((a, k) => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(m.P, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(m.N, 3)); const col = (k + r) % 4; g.setAttribute('uv', new THREE.Float32BufferAttribute(m.U.map((v, i) => (i & 1 ? 1 - (v + (col >> 1) * 1024) / 2048 : (v + (col & 1) * 1024) / 2048)), 2)); g.setIndex(m.I); const x = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ map: t, roughness: 0.32, metalness: 0.15 })); x.position.set((k - 1) * 5.6, 0, (r - 1.5) * 4.6); x.rotation.y = a; x.castShadow = x.receiveShadow = true; sc.add(x); }); });
+  const cam = new THREE.PerspectiveCamera(24, 1600 / 1300, 0.1, 200); cam.position.set(0, 9, 34); cam.lookAt(0, 0, 0.3); cam.zoom = 1.15; cam.updateProjectionMatrix(); R.render(sc, cam); return { url: R.domElement.toDataURL('image/jpeg', 0.92), tris }; };
+window.ready = true;
+</script>
