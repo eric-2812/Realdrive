@@ -2,7 +2,8 @@ import './style.css';
 import { MapEditor } from './ui/map.js';
 import { applyI18n, getLang, setLang, t } from './ui/i18n.js';
 import { fetchOsm } from './data/overpass.js';
-import { fetchElevation } from './data/terrain.js';
+import { REACH } from './core/backdrop.js';
+import { fetchElevation, fetchFarElevation } from './data/terrain.js';
 import { fetchHires, hiresForCountry } from './data/hires.js';
 import { CATASTRO_CREDIT, fetchCatastroGaps } from './data/catastro.js';
 import { reverseGeocode, searchPlace } from './data/geocode.js';
@@ -179,56 +180,50 @@ function log(text, cls = '') {
 }
 
 // --- Build ----------------------------------------------------------------------------------
-function runWorker(payload, transfer, onProgress) {
-  const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  job.worker = worker;
+/** Start a worker that belongs to the current job, so cancelling stops it. */
+function startWorker(worker) {
+  job.workers.add(worker);
+  return worker;
+}
+function stopWorker(worker) {
+  worker.terminate();
+  job?.workers.delete(worker);
+}
+/** Send a message to a worker and wait for its answer. */
+function ask(worker, payload, transfer = [], onProgress = () => {}) {
   return new Promise((resolve, reject) => {
-    job.rejectWorker = reject;
+    job.abort.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
     worker.onmessage = (e) => {
-      if (e.data.progress) return onProgress(e.data.progress);
-      worker.terminate();
-      if (e.data.error) reject(new Error(e.data.error));
-      else resolve(e.data.track);
+      if (e.data.progress) onProgress(e.data.progress);
+      else if (e.data.error) reject(new Error(e.data.error));
+      else resolve(e.data);
     };
-    worker.onerror = (e) => {
-      worker.terminate();
-      reject(new Error(e.message || 'Worker failed'));
-    };
-    worker.postMessage({ id: 1, ...payload }, transfer);
+    worker.onerror = (e) => reject(new Error(e.message || 'Worker failed'));
+    worker.postMessage(payload, transfer);
   });
 }
+const trackWorker = () => startWorker(new Worker(new URL('./worker.js', import.meta.url), { type: 'module' }));
+const imageryWorker = () => startWorker(new Worker(new URL('./imagery-worker.js', import.meta.url), { type: 'module' }));
+const textureWorker = () => startWorker(new Worker(new URL('./texture-worker.js', import.meta.url), { type: 'module' }));
 
-function runImagery(payload, onProgress) {
-  const worker = new Worker(new URL('./imagery-worker.js', import.meta.url), { type: 'module' });
-  job.worker = worker;
-  return new Promise((resolve, reject) => {
-    job.rejectWorker = reject;
-    worker.onmessage = (e) => {
-      if (e.data.progress) return onProgress(...e.data.progress);
-      worker.terminate();
-      if (e.data.error) reject(new Error(e.data.error));
-      else resolve(e.data.result);
-    };
-    worker.onerror = (e) => {
-      worker.terminate();
-      reject(new Error(e.message || 'Imagery worker failed'));
-    };
-    worker.postMessage(payload);
-  });
-}
+/** Every buffer inside an elevation object, to hand it over without copying. */
+const elevationBuffers = (el) => (el ? [...el.tiles, ...(el.far?.tiles || [])].map((x) => x.heights.buffer).concat((el.hires || []).map((r) => r.data.buffer)) : []);
+const copyElevation = (el) => {
+  const tiles = (list) => list.map((x) => ({ ...x, heights: x.heights.slice() }));
+  return el && { zoom: el.zoom, tiles: tiles(el.tiles), hires: el.hires?.map((r) => ({ ...r, data: r.data.slice() })), far: el.far && { zoom: el.far.zoom, tiles: tiles(el.far.tiles) } };
+};
 
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
 async function build() {
   if (job) {
     job.abort.abort();
-    job.worker?.terminate();
-    job.rejectWorker?.(new DOMException('Aborted', 'AbortError'));
+    job.workers.forEach((w) => w.terminate());
     return;
   }
   const sel = editor.selection();
   if (!sel || selectionProblem()) return;
-  job = { abort: new AbortController() };
+  job = { abort: new AbortController(), workers: new Set() };
   const signal = job.abort.signal;
   ui.build.textContent = t('cancel');
   ui.result.hidden = true;
@@ -273,11 +268,11 @@ async function build() {
       }
     }
     let elevation = null;
-    const transfer = [];
     if (ui.elevation.checked) {
       const li = log(t('stDem', 0, '…'));
       elevation = await fetchElevation(dataSel, { signal, onProgress: (d, n) => (li.textContent = t('stDem', d, n)) });
-      for (const tile of elevation.tiles) transfer.push(tile.heights.buffer);
+      // The hills around, for the horizon. Nice to have: the track is fine without it.
+      const farPromise = fetchFarElevation(dataSel, REACH, { signal }).catch(() => null);
       // LiDAR elevation where the country publishes it (Spain, France, USA).
       const country = hiresForCountry((await wherePromise).code);
       if (country) {
@@ -286,7 +281,6 @@ async function build() {
           const hires = await fetchHires(dataSel, country, { signal, onProgress: (d, n) => (hli.textContent = t('stHires', '', d, n)) });
           if (hires.rasters.length) {
             elevation.hires = hires.rasters;
-            for (const r of hires.rasters) transfer.push(r.data.buffer);
             credits.push(hires.credit);
             hli.textContent = t('stHiresDone', hires.name, hires.res);
           } else hli.textContent = t('hiresFailed');
@@ -295,6 +289,7 @@ async function build() {
           hli.textContent = t('hiresFailed');
         }
       }
+      elevation.far = await farPromise;
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     const toolsPromise = loadBuildTools();
@@ -312,11 +307,9 @@ async function build() {
     const buildPayload = { route, box: sel.box || null, osm, elevation, opts };
     const onStage = (stage) => (stageLi.textContent = t('stBuild')[stage] || stage);
     // The elevation tiles are transferred to the worker; keep a copy in case we rebuild without photos.
-    const elevationCopy =
-      usePhoto && elevation
-        ? { zoom: elevation.zoom, tiles: elevation.tiles.map((x) => ({ ...x, heights: x.heights.slice() })), hires: elevation.hires?.map((r) => ({ ...r, data: r.data.slice() })) }
-        : null;
-    let track = await runWorker(buildPayload, transfer, onStage);
+    const elevationCopy = usePhoto ? copyElevation(elevation) : null;
+    const builder = trackWorker();
+    let { track } = await ask(builder, { id: 1, ...buildPayload }, elevationBuffers(elevation), onStage);
     const where = await wherePromise;
     let previews = {};
     let imageryCredit = '';
@@ -327,10 +320,19 @@ async function build() {
       const zoom = photoZoom(track.center[0], 256 / size, src.maxZoom);
       const photoLi = log(t('stPhoto', src.name, 0, track.photoChunks.length));
       try {
-        const photos = await runImagery(
-          { chunks: track.photoChunks, center: track.center, source: sourceKey, size, zoom, previewSize: track.photoChunks.length > 200 ? 128 : track.photoChunks.length > 50 ? 256 : 512 },
-          (d, n) => (photoLi.textContent = t('stPhoto', src.name, d, n)),
+        const { result: photos } = await ask(
+          imageryWorker(),
+          { chunks: track.photoChunks, center: track.center, source: sourceKey, size, zoom, previewSize: track.photoChunks.length > 200 ? 128 : track.photoChunks.length > 50 ? 256 : 512, backdrop: track.backdrop, plants: opts.trees },
+          [],
+          ([d, n]) => (photoLi.textContent = t('stPhoto', src.name, d, n)),
         );
+        if (photos.plants.length) {
+          onStage('trees');
+          const { planted } = await ask(builder, { id: 2, plants: photos.plants });
+          track.meshes.push(...planted.meshes);
+          track.stats.trees += planted.count;
+          track.stats.triangles += planted.meshes.reduce((n, m) => n + m.indices.length / 3, 0);
+        }
         if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
         track.photoTextures = photos.textures;
         previews = photos.previews;
@@ -344,7 +346,8 @@ async function build() {
         photoLi.textContent = t('photoFailed');
         buildPayload.opts = { ...opts, photo: false };
         buildPayload.elevation = elevationCopy;
-        track = await runWorker(buildPayload, elevationCopy ? [...elevationCopy.tiles.map((x) => x.heights.buffer), ...(elevationCopy.hires || []).map((r) => r.data.buffer)] : [], onStage);
+({ track } = await ask(trackWorker(), { id: 1, ...buildPayload }, elevationBuffers(elevationCopy), onStage));
+        previews = {};
       }
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -356,13 +359,18 @@ async function build() {
     $('[data-tab="3d"]').disabled = false;
     showTab('3d');
     viewer.show(track, previews);
+    // The game's versions of the textures, prepared while the preview appears.
+    const photoTextures = track.photoTextures || {};
+    const names = tools.texturesFor([...new Set(track.meshes.map((m) => m.material))]).filter((n) => !photoTextures[`rd_${n}.dds`]);
+    const texturesPromise = ask(textureWorker(), { names, base: document.baseURI });
+    texturesPromise.catch(() => {});
     await nextFrame();
 
     const packLi = log(t('stPack'));
     const name = ui.name.value.trim() || placeName || ui.name.placeholder || 'RealDrive';
     const [preview, outline, map] = await Promise.all([viewer.snapshot(), tools.outlineImage(track), tools.mapImage(track)]);
     const pkg = tools.packageTrack(track, { name, country: where.country, city: where.city, credits }, {
-      textures: { ...tools.materialTextures(), ...(track.photoTextures || {}) },
+      textures: { ...(await texturesPromise).result, ...photoTextures },
       preview,
       outline,
       map,
@@ -383,6 +391,7 @@ async function build() {
       log(`${t('error')}: ${msg}`, 'err');
     }
   } finally {
+    [...job.workers].forEach(stopWorker);
     job = null;
     ui.build.textContent = t('build');
     updateStatus();
@@ -435,6 +444,7 @@ $('#btn-install').addEventListener('click', async () => {
 
 $('#btn-tour').addEventListener('click', () => {
   showTab('3d');
+  $('#stage').scrollIntoView({ block: 'nearest' }); // on phones the panel can be covering it
   viewer?.startTour();
 });
 

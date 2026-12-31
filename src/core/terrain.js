@@ -31,7 +31,7 @@ function quadHeight(a, b, c, d, u, w, altDiagonal) {
  *   meshes (MeshSet), photo (bool), triUp(builder, a, b, c)
  */
 export function buildTerrain(p) {
-  const { bounds, cell, inRegion, skip, ground, needsDetail, meshes, photo, triUp, onGrid = () => {} } = p;
+  const { bounds, cell, inRegion, skip, ground, needsDetail, meshes, photo, triUp, inTown = () => false, onGrid = () => {} } = p;
   const per = Math.max(1, Math.round(CHUNK / cell)); // coarse cells per chunk side
   const step = CHUNK / per;
   const gx0 = Math.floor(bounds.x0 / step), gx1 = Math.ceil(bounds.x1 / step);
@@ -116,15 +116,29 @@ export function buildTerrain(p) {
         }
         return id;
       };
+      // Near-vertical ground (cuttings, retaining walls): an aerial photo has no detail
+      // there, only a smear, so those faces get stone in town and rock elsewhere.
+      const corners = (t) => t.map((i) => [b.pos[i * 3], b.pos[i * 3 + 1], b.pos[i * 3 + 2]]);
+      const normal = ([p0, p1, p2]) => {
+        const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2], vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+        const n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx], l = Math.hypot(...n) || 1;
+        return n.map((v) => Math.abs(v) / l);
+      };
+      const steep = (t) => {
+        const P = corners(t), up = normal(P)[1];
+        if (up > 0.76) return null;
+        if (inTown(P[0][0], P[0][2])) return 'scarp_wall';
+        return up < 0.6 ? 'scarp_rock' : null;
+      };
+      const stone = (mat, t) => {
+        const P = corners(t), n = normal(P), w = meshes.reserve(mat, 'GRASS', cx + ',' + cz, 3);
+        triUp(w, ...P.map(([x, y, z]) => w.vertex(x, y, z, (n[2] > n[0] ? x : z) / 3.2, y / 3.2)));
+      };
       const quad = (li, lj, s, alt) => {
         const a = vert(li, lj), bb = vert(li + s, lj), c = vert(li, lj + s), d = vert(li + s, lj + s);
-        if (alt) {
-          triUp(b, a, bb, d);
-          triUp(b, a, d, c);
-        } else {
-          triUp(b, a, bb, c);
-          triUp(b, bb, d, c);
-        }
+        const pair = alt ? [[a, bb, d], [a, d, c]] : [[a, bb, c], [bb, d, c]];
+        const kind = steep(pair[0]) || steep(pair[1]);
+        for (const t of pair) kind ? stone(kind, t) : triUp(b, ...t);
         tris += 2;
       };
       for (const [i, j, k] of cells) {

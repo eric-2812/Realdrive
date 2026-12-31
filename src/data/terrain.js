@@ -43,7 +43,18 @@ async function decodePng(blob) {
  */
 export async function fetchElevation(selection, { signal, onProgress = () => {} } = {}) {
   const zoom = pickZoom(selection);
-  const list = tilesForSelection(selection, zoom);
+  return fetchTiles(tilesForSelection(selection, zoom), zoom, { signal, onProgress });
+}
+
+/** Coarse elevation of the surroundings, for the hills beyond the track. */
+export async function fetchFarElevation({ box, route }, metres, { signal } = {}) {
+  const b = bboxOf(box ? [[box.south, box.west], [box.north, box.east]] : route, metres);
+  let zoom = 12;
+  while (zoom > 8 && tilesForBox(b, zoom).length > 30) zoom--;
+  return fetchTiles(tilesForBox(b, zoom), zoom, { signal, onProgress: () => {} });
+}
+
+async function fetchTiles(list, zoom, { signal, onProgress }) {
   const tiles = [];
   let done = 0;
   const queue = list.slice();

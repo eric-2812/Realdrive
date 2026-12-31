@@ -1,0 +1,15 @@
+{
+  "fac_res_a": { "style": "res", "wall": "#d9ccb2", "frame": 15262683, "blind": 14076355, "floor": 3.2, "rows": 4, "seed": 11 },
+  "fac_res_b": { "style": "res", "wall": "#e6e2d8", "frame": 9145227, "blind": 12171705, "floor": 3.2, "rows": 4, "seed": 23, "sill": "#a9a59c" },
+  "fac_res_c": { "style": "eixample", "wall": "#cdc0a8", "stone": "#bfb196", "wood": 5979182, "shut": 6964284, "floor": 3.2, "rows": 4, "seed": 5 },
+  "fac_res_d": { "style": "eixample", "wall": "#c4ac9c", "stone": "#cfc4b0", "wood": 14735052, "shut": 4346959, "floor": 3.2, "rows": 4, "seed": 9 },
+  "fac_brick": { "style": "brick", "wall": "#94604e", "floor": 3.2, "rows": 4, "seed": 31 },
+  "fac_office": { "style": "office", "floor": 3.6, "rows": 4, "seed": 2 },
+  "fac_industrial": { "style": "industrial", "wall": "#a9adad", "floor": 4.5, "rows": 2, "seed": 3 },
+  "fac_house_a": { "style": "house", "wall": "#ece7dc", "frame": 7031846, "shutters": 7031846, "floor": 3.0, "rows": 4, "seed": 41 },
+  "fac_house_b": { "style": "house", "wall": "#dbc9a8", "frame": 15262683, "blind": 13681336, "floor": 3.0, "rows": 4, "seed": 43 },
+  "fac_house_c": { "style": "house", "wall": "#cdb19e", "frame": 15262683, "shutters": 4875866, "bars": 1, "floor": 3.0, "rows": 4, "seed": 47 },
+  "fac_stone": { "style": "stone", "wall": "#a89a80", "floor": 4.0, "rows": 2, "seed": 53 },
+  "gnd_shop": { "style": "shop", "floor": 4.0, "rows": 1, "seed": 61 },
+  "gnd_res": { "style": "entrance", "floor": 4.0, "rows": 1, "seed": 67 }
+}

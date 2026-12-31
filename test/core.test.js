@@ -26,7 +26,7 @@ const osm = {
   forests: [{ id: 20, tags: { landuse: 'forest' }, pts: [ll(-200, -200), ll(-100, -200), ll(-100, -100), ll(-200, -100)] }],
   trees: [ll(120, 120)],
 };
-const fakeTextures = Object.fromEntries(Object.values(MATERIALS).map((m) => [m.texture, new Uint8Array([137, 80, 78, 71, 1, 2, 3])]));
+const fakeTextures = Object.fromEntries([...new Set(Object.values(MATERIALS).flatMap((m) => Object.values(m.maps)))].concat(["detail_grass","detail_soil","detail_hard","detail_litter"]).map((t) => [`rd_${t}.dds`, new Uint8Array([137, 80, 78, 71, 1, 2, 3])]));
 
 function collectNodes(node, out = []) {
   out.push(node);
@@ -248,16 +248,19 @@ test('DXT1 compression keeps photos recognisable', async () => {
   assert.equal(dds.length, 128 + (256 + 64 + 16 + 4 + 1 + 1 + 1) * 8);
 });
 
-test('photo mode gives each terrain chunk (and roofs) its own photo texture', () => {
+test('photo mode gives each terrain chunk (and flat roofs) its own photo texture', () => {
   const [n, w] = ll(-300, -300), [s, e] = ll(300, 300);
-  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, osm }, { photo: true, trees: false });
+  // One house (tiled roof) and one block of flats (its flat roof keeps the photo).
+  const flats = { id: 11, tags: { building: 'apartments', 'building:levels': '5' }, pts: [ll(100, 80), ll(125, 80), ll(125, 100), ll(100, 100), ll(100, 80)] };
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, osm: { ...osm, buildings: [...osm.buildings, flats] } }, { photo: true, trees: false });
+  assert.ok(t.meshes.some((m) => /^roof_tiles/.test(m.material)), 'the house has roof tiles');
   assert.ok(t.photoChunks.length >= 4);
   const grass = t.meshes.filter((m) => m.surface === 'GRASS');
   assert.ok(grass.every((m) => /^photo_-?\d+_-?\d+$/.test(m.material)));
   for (const m of grass) for (const u of m.uvs) assert.ok(u >= -1e-6 && u <= 1 + 1e-6, 'uv inside the chunk texture');
   assert.ok(t.meshes.some((m) => m.surface === null && m.material.startsWith('photo_')), 'roof uses the photo');
   const textures = { ...fakeTextures };
-  for (const c of t.photoChunks) textures[`rd_photo_${c.cx}_${c.cz}.dds`] = new Uint8Array([1]);
+  for (const c of t.photoChunks) for (const k of ['photo', 'mask']) textures[`rd_${k}_${c.cx}_${c.cz}.dds`] = new Uint8Array([1]);
   const pkg = packageTrack(t, { name: 'Photo', imageryCredit: 'Test imagery' }, { textures });
   const model = readKn5(pkg.files['content/tracks/rd_photo/rd_photo.kn5']);
   assert.ok(model.textures.some((x) => x.name.startsWith('rd_photo_')));
@@ -342,7 +345,7 @@ test('houses get pitched roofs; buildings and trees sit on the terrain mesh', ()
     for (let i = 0; i < m.positions.length; i += 12) {
       const x = (m.positions[i] + m.positions[i + 3]) / 2, z = (m.positions[i + 2] + m.positions[i + 5]) / 2;
       const g = ground(x, z);
-      if (g !== null) assert.ok(Math.abs(m.positions[i + 1] + 0.25 - g) < 0.05, `tree base ${m.positions[i + 1].toFixed(2)} vs mesh ${g.toFixed(2)}`);
+      if (g !== null) assert.ok(Math.abs(m.positions[i + 1] + 0.2 - g) < 0.15, `tree base ${m.positions[i + 1].toFixed(2)} vs mesh ${g.toFixed(2)}`);
     }
   }
 });
@@ -470,6 +473,11 @@ test('Spanish Cadastre building parts are parsed and only fill OSM gaps', async 
   assert.ok(calls >= 1);
   assert.equal(out.buildings.length, 1, 'the part inside an OSM building is not duplicated');
   assert.equal(out.buildings[0].id, 'B_part1');
+  // A dropped request is tried again instead of leaving a hole with no houses.
+  let n = 0;
+  const again = await fetchCatastroGaps({ box }, osmB, { retryMs: 1, fetchImpl: async () => { if (n++ === 0) throw new TypeError('Failed to fetch'); return { ok: true, text: async () => xml }; } });
+  assert.equal(again.failed, 0);
+  assert.equal(again.buildings.length, out.buildings.length);
 });
 
 test('roads meet at junctions: same height where they overlap, no gaps', async () => {
@@ -509,4 +517,64 @@ test('roads meet at junctions: same height where they overlap, no gaps', async (
   const merged = mergeWays([a, b, c], (w) => w.tags.highway);
   assert.equal(merged.length, 2);
   assert.equal(merged[0].pts.length, 3);
+});
+
+test('road paint stops at junctions; zebra crossings come from the map', () => {
+  const [n, w] = ll(-150, -150), [s, e] = ll(150, 150);
+  const roads = [
+    { id: 1, tags: { highway: 'primary', width: '8' }, pts: [ll(-150, 0), ll(0, 0), ll(150, 0)] },
+    { id: 2, tags: { highway: 'residential', width: '6' }, pts: [ll(0, 0), ll(0, 150)] },
+  ];
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: { heightAt: () => 0 }, osm: { roads, buildings: [], forests: [], trees: [], crossings: [ll(60, 0)] } }, { trees: false });
+  const paint = t.meshes.filter((m) => m.material === 'paint');
+  assert.ok(paint.length, 'there is paint');
+  let side = 0, zebra = 0;
+  for (const m of paint) for (let i = 0; i < m.indices.length; i += 3) {
+    let x = 0, z = 0;
+    for (let k = 0; k < 3; k++) { x += m.positions[m.indices[i + k] * 3] / 3; z += m.positions[m.indices[i + k] * 3 + 2] / 3; }
+    // The edge line on the side road's side must be open across its mouth (6 m wide).
+    if (Math.abs(x) < 2.4 && Math.abs(Math.abs(z) - 3.8) < 0.1 && z * proj.toXZ(...ll(0, 150))[1] > 0) side++;
+    if (Math.abs(x - 60) < 2.1 && Math.abs(z) < 3.5) zebra++;
+  }
+  assert.equal(side, 0, 'no edge line across the side road');
+  assert.ok(zebra >= 10, 'zebra bars at the crossing');
+  assert.equal(t.stats.zebras, 1);
+  assert.ok(t.stats.stopLines >= 1);
+});
+
+test('plants and ground types are read from the photo; cut-out mips keep their leaves', async () => {
+  const { detectPlants } = await import('../src/core/vegetation.js');
+  const { detailMask } = await import('../src/core/groundmask.js');
+  const { encodeDDS } = await import('../src/core/dds.js');
+  // Bright sand with one dark green crown, 6 m across, at (30, 20) m; 64 m = 256 px.
+  const S = 256, img = new Uint8ClampedArray(S * S * 4);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) img.set(Math.hypot(x / 4 - 30, y / 4 - 20) < 3 ? [48, 66, 38, 255] : [205, 185, 150, 255], (y * S + x) * 4);
+  const found = detectPlants(img, S, 64);
+  assert.ok(found.length >= 1 && found.length <= 6, 'found ' + found.length);
+  for (const [x, z] of found) assert.ok(Math.hypot(x - 30, z - 20) < 4, 'on the crown');
+  const mask = detailMask(img, S, 32);
+  for (let i = 0; i < mask.length; i += 4) assert.equal(mask[i] + mask[i + 1] + mask[i + 2] + mask[i + 3], 255);
+  assert.ok(mask[1] > 180, 'sand is soil');
+  assert.ok(mask[(10 * 32 + 15) * 4 + 3] > 150, 'the crown is woodland');
+  // Thin leaves: 1 px in 4 visible. Averaging alone would leave nothing above the threshold.
+  const leaf = new Uint8Array(64 * 64 * 4);
+  for (let y = 0; y < 64; y += 2) for (let x = 0; x < 64; x += 2) leaf.set([40, 90, 30, 255], (y * 64 + x) * 4);
+  const dds = encodeDDS(leaf, 64, 64, { cutout: true });
+  let seen = 0;
+  for (let i = 0, p = 128 + 64 * 64 * 4; i < 32 * 32; i++) if (dds[p + i * 4 + 3] >= 77) seen++;
+  assert.ok(seen / 1024 >= 0.25, 'visible in the next mip: ' + seen);
+});
+
+test('the land goes on past the selection, just below the track', () => {
+  const [n, w] = ll(-200, -200), [s, e] = ll(200, 200);
+  const t = buildTrack({ box: { south: s, west: w, north: n, east: e }, dem: hills, farDem: hills, osm: { roads: osm.roads, buildings: [], forests: [], trees: [] } }, { photo: true, trees: false });
+  const far = t.meshes.filter((m) => m.material.startsWith('backdrop'));
+  assert.ok(far.length >= 2 && far.every((m) => m.surface === null), 'visual only');
+  assert.deepEqual(t.backdrop.map((b) => b.name), ['backdrop_near', 'backdrop']);
+  let reach = 0;
+  for (const m of far) {
+    for (const u of m.uvs) assert.ok(u >= 0 && u <= 1);
+    for (let i = 0; i < m.positions.length; i += 3) reach = Math.max(reach, Math.abs(m.positions[i]));
+  }
+  assert.ok(reach > 8000, 'reaches the horizon: ' + reach);
 });

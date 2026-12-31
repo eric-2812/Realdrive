@@ -1,0 +1,122 @@
+<!doctype html><meta charset=utf-8><title>Facade baker</title>
+<!-- Models a 4-bay x 4-floor piece of facade in 3D and bakes it to a flat texture:
+     colour x ambient occlusion (many soft shadowed lights averaged) and a normal map.
+     Driven by bake.cjs; ?tex= is the folder with the CC0 source textures. -->
+<script type=module>
+import * as THREE from '/node_modules/three/build/three.module.js';
+const TEX = new URLSearchParams(location.search).get('tex');
+const loader = new THREE.TextureLoader(), cache = {};
+const load = (n, m) => (cache[n + m] ??= loader.loadAsync(`${TEX}/${n}_${m}_1k.jpg`).then((t) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; if (m === 'diff') t.colorSpace = THREE.SRGBColorSpace; return t; }));
+function rng(s) { return () => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const BAY = 3.6;
+let R, scene, floorH, rows;
+const flat = (color, o = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.8, metalness: 0, ...o });
+
+/** Photo material: recoloured to `tint` (keeps the texture's contrast), metres per repeat. */
+async function photo(name, tint, metres, contrast = 1, nrm = 1) {
+  const [map, normalMap] = await Promise.all([load(name, 'diff'), load(name, 'nor_gl')]);
+  const m = new THREE.MeshStandardMaterial({ map, normalMap, roughness: 0.95 }); m.normalScale.set(nrm, nrm); m.userData.metres = metres;
+  if (tint) {
+    // average colour of the photo, so tint is what you get on average
+    const c = document.createElement('canvas'); c.width = c.height = 1; const x = c.getContext('2d'); x.drawImage(map.image, 0, 0, 1, 1); const p = x.getImageData(0, 0, 1, 1).data; const avg = new THREE.Color().setRGB(p[0] / 255, p[1] / 255, p[2] / 255, THREE.SRGBColorSpace), t = new THREE.Color(tint);
+    m.onBeforeCompile = (s) => { s.fragmentShader = s.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>\n float l_=dot(diffuseColor.rgb,vec3(.333))/${((avg.r + avg.g + avg.b) / 3).toFixed(5)}; diffuseColor.rgb=vec3(${t.r.toFixed(5)},${t.g.toFixed(5)},${t.b.toFixed(5)})*mix(1.,l_,${contrast.toFixed(3)});`); };
+    m.customProgramCacheKey = () => name + tint + contrast;
+  }
+  return m;
+}
+/** Box with world-scale UVs (x/y in metres). */
+function box(m, x0, x1, y0, y1, z0, z1) {
+  const g = new THREE.BoxGeometry(x1 - x0, y1 - y0, z1 - z0); g.translate((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+  const s = m.userData.metres; if (s) { const p = g.attributes.position, n = g.attributes.normal, uv = g.attributes.uv; for (let i = 0; i < p.count; i++) { const side = Math.abs(n.getX(i)) > 0.5, top = Math.abs(n.getY(i)) > 0.5; uv.setXY(i, (side ? p.getZ(i) : p.getX(i)) / s, (top ? p.getZ(i) : p.getY(i)) / s); } }
+  const o = new THREE.Mesh(g, m); o.castShadow = o.receiveShadow = true; scene.add(o); return o;
+}
+/** Wall with rectangular holes: strips around the openings of one cell. */
+function wallCell(m, x0, x1, y0, y1, holes, z = 0) {
+  const hs = holes.slice().sort((a, b) => a[0] - b[0]); let x = x0;
+  for (const [a, b, c, d] of hs) { if (a > x) box(m, x, a, y0, y1, z - 0.3, z); if (c > y0) box(m, a, b, y0, c, z - 0.3, z); if (d < y1) box(m, a, b, d, y1, z - 0.3, z); x = b; }
+  if (x < x1) box(m, x, x1, y0, y1, z - 0.3, z);
+}
+// Glass: a painted picture of what you see in a window by day: sky reflection fading into a dark room, curtains.
+function glassMat(r, w, h, curtain) {
+  const c = document.createElement('canvas'); c.width = 128; c.height = Math.round(128 * h / w); const x = c.getContext('2d'), H = c.height;
+  const g = x.createLinearGradient(0, 0, 0, H); const k = 0.75 + r() * 0.4; g.addColorStop(0, `rgb(${138 * k},${148 * k},${156 * k})`); g.addColorStop(0.45, `rgb(${84 * k},${91 * k},${95 * k})`); g.addColorStop(1, `rgb(${44 * k},${46 * k},${46 * k})`); x.fillStyle = g; x.fillRect(0, 0, 128, H);
+  if (curtain) { const cw = 128 * (0.18 + r() * 0.32), a = 0.35 + r() * 0.4; for (const s of [0, 1]) { if (r() < 0.15) continue; for (let i = 0; i < cw; i += 3) { const v = 168 + Math.sin(i * 0.55 + s) * 13; x.fillStyle = `rgba(${v},${v - 4},${v - 14},${a})`; x.fillRect(s ? 128 - i - 3 : i, 0, 3, H); } } }
+  // reflected skyline, out of focus
+  x.filter = 'blur(5px)'; x.fillStyle = `rgba(18,20,23,${0.18 + r() * 0.2})`; let px = 0; while (px < 128) { const bw = 14 + r() * 34, bh = H * (0.25 + r() * 0.35); x.fillRect(px, H - bh, bw, bh); px += bw; }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; const m = new THREE.MeshBasicMaterial({ map: t }); m.userData.glass = true; return m;
+}
+function glass(r, x0, x1, y0, y1, z, curtain = true) { const g = new THREE.PlaneGeometry(x1 - x0, y1 - y0); g.translate((x0 + x1) / 2, (y0 + y1) / 2, z); scene.add(new THREE.Mesh(g, glassMat(r, x1 - x0, y1 - y0, curtain))); }
+
+/** A window in opening [x0,x1,y0,y1]: frame, two leaves, glass, optional roller blind / shutters / sill. */
+function windowIn(r, [x0, x1, y0, y1], o) {
+  const f = flat(o.frame ?? 0xe8e6e0, { roughness: 0.5 }), z = o.z ?? -0.16, t = 0.055;
+  glass(r, x0, x1, y0, y1, z - 0.03, o.curtain !== false);
+  box(f, x0, x1, y1 - t, y1, z - 0.04, z + 0.02); box(f, x0, x1, y0, y0 + t, z - 0.04, z + 0.02); box(f, x0, x0 + t, y0, y1, z - 0.04, z + 0.02); box(f, x1 - t, x1, y0, y1, z - 0.04, z + 0.02);
+  const leaves = o.leaves ?? 2; for (let i = 1; i < leaves; i++) { const c = x0 + (x1 - x0) * i / leaves; box(f, c - 0.05, c + 0.05, y0, y1, z - 0.04, z + 0.025); }
+  if (o.bars) for (let k = 1; k <= o.bars; k++) { const y = y0 + (y1 - y0) * k / (o.bars + 1); box(f, x0, x1, y - 0.015, y + 0.015, z - 0.03, z + 0.01); }
+  if (o.sill) box(o.sill, x0 - 0.08, x1 + 0.08, y0 - 0.06, y0, -0.2, 0.06);
+  if (o.blind) { // roller blind, lowered by a random amount
+    const q = r(), drop = q < 0.3 ? 0.1 : q < 0.5 ? 1 : 0.15 + r() * 0.65, b = flat(o.blind, { roughness: 0.65 }), h = (y1 - y0) * drop; for (let y = y1; y > y1 - h; y -= 0.055) box(b, x0 + 0.03, x1 - 0.03, Math.max(y1 - h, y - 0.05), y, z + 0.03, z + 0.055); }
+  if (o.shutters) { const s = flat(o.shutters, { roughness: 0.7 }), w = (x1 - x0) / 2; const closed = r() < 0.18; for (const k of [0, 1]) { const a = closed ? (k ? x0 + w : x0) : k ? x1 + 0.02 : x0 - w - 0.02, zz = closed ? -0.05 : 0.015; box(s, a, a + 0.05, y0, y1, zz, zz + 0.045); box(s, a + w - 0.05, a + w, y0, y1, zz, zz + 0.045); box(s, a, a + w, y0, y0 + 0.07, zz, zz + 0.045); box(s, a, a + w, y1 - 0.07, y1, zz, zz + 0.045); for (let y = y0 + 0.09; y < y1 - 0.08; y += 0.06) { const l = box(s, a + 0.05, a + w - 0.05, y, y + 0.045, zz + 0.005, zz + 0.03); l.geometry.rotateX(0); } } }
+}
+function railing(x0, x1, y0, z, color = 0x26282a) { const m = flat(color, { roughness: 0.5 }); box(m, x0, x1, y0 + 0.98, y0 + 1.03, z - 0.03, z + 0.02); box(m, x0, x1, y0 + 0.08, y0 + 0.11, z - 0.02, z + 0.01); for (let x = x0; x <= x1; x += 0.115) box(m, x - 0.009, x + 0.009, y0 + 0.1, y0 + 1, z - 0.012, z + 0.006); }
+
+const cx = (b) => b * BAY + BAY / 2;
+const STYLES = {
+  // Plastered flats with roller blinds: the everyday Spanish apartment block.
+  async res(o, r) { const w = await photo('plastered_wall', o.wall, 2.4, 0.7, 0.7), sill = await photo('brushed_concrete', o.sill ?? '#b9b2a4', 2);
+    for (let f = 0; f < rows; f++) for (let b = 0; b < 4; b++) { const y = f * floorH, x = b * BAY, wide = b % 2 === 0; const W = wide ? 1.7 : 1.15, h = [cx(b) - W / 2, cx(b) + W / 2, y + 0.95, y + 2.45]; wallCell(w, x, x + BAY, y, y + floorH, [h]); windowIn(r, h, { frame: o.frame, blind: o.blind, sill, leaves: 2 }); }
+    for (let f = 0; f < rows; f++) box(sill, 0, 4 * BAY, f * floorH - 0.02, f * floorH + 0.16, -0.05, 0.035); },
+  // Older city building: tall French windows, stone surrounds. Balconies are real geometry in the track.
+  async eixample(o, r) { const w = await photo('plastered_wall_04', o.wall, 3, 0.9, 0.6), st = await photo('brushed_concrete', o.stone, 2.2, 0.6), wood = o.wood;
+    for (let f = 0; f < rows; f++) for (let b = 0; b < 4; b++) { const y = f * floorH, x = b * BAY, h = [cx(b) - 0.62, cx(b) + 0.62, y + 0.12, y + 2.6]; wallCell(w, x, x + BAY, y, y + floorH, [h]); windowIn(r, h, { frame: wood, leaves: 2, bars: 2, z: -0.2, shutters: r() < 0.5 ? o.shut : 0 });
+      box(st, h[0] - 0.2, h[0], y + 0.05, h[3] + 0.18, -0.02, 0.05); box(st, h[1], h[1] + 0.2, y + 0.05, h[3] + 0.18, -0.02, 0.05); box(st, h[0] - 0.28, h[1] + 0.28, h[3], h[3] + 0.22, -0.02, 0.09); box(st, h[0] - 0.34, h[1] + 0.34, h[3] + 0.22, h[3] + 0.29, -0.02, 0.16); }
+    for (let f = 0; f < rows; f++) box(st, 0, 4 * BAY, f * floorH - 0.05, f * floorH + 0.1, -0.05, 0.06); },
+  async brick(o, r) { const w = await photo('red_brick_03', o.wall, 1.55, 1, 1), s = await photo('brushed_concrete', '#aaa59a', 2);
+    for (let f = 0; f < rows; f++) for (let b = 0; b < 4; b++) { const y = f * floorH, x = b * BAY, W = b === 1 ? 2.1 : 1.4, h = [cx(b) - W / 2, cx(b) + W / 2, y + 0.95, y + 2.4]; wallCell(w, x, x + BAY, y, y + floorH, [h]); windowIn(r, h, { frame: 0x8d8b86, blind: 0xd9d4c6, sill: s, leaves: b === 1 ? 3 : 2 }); }
+    for (let f = 0; f < rows; f++) box(s, 0, 4 * BAY, f * floorH - 0.02, f * floorH + 0.24, -0.05, 0.03); },
+  async office(o, r) { const m = flat(0x5a6066, { roughness: 0.4 }), sp = flat(0x39424a, { roughness: 0.35 });
+    for (let f = 0; f < rows; f++) { const y = f * floorH; box(sp, 0, 4 * BAY, y, y + 0.85, -0.12, -0.04); for (let c = 0; c < 12; c++) { const x = c * 1.2; glass(r, x, x + 1.2, y + 0.85, y + floorH, -0.08, r() < 0.35); if (r() < 0.3) box(flat(0xc9c9c4), x + 0.04, x + 1.16, y + floorH - 0.3 - r() * 1.3, y + floorH - 0.04, -0.079, -0.07); box(m, x - 0.03, x + 0.03, y, y + floorH, -0.1, 0.06); } box(m, 0, 4 * BAY, y + 0.82, y + 0.9, -0.1, 0.03); box(m, 0, 4 * BAY, y - 0.04, y + 0.04, -0.1, 0.03); } },
+  async industrial(o, r) { const w = await photo('box_profile_metal_sheet', o.wall, 2.6, 1, 1.2), t = flat(0x54595d);
+    for (let f = 0; f < rows; f++) { const y = f * floorH; for (let b = 0; b < 4; b++) { const h = [b * BAY + 0.2, (b + 1) * BAY - 0.2, y + 3.1, y + 3.95]; wallCell(w, b * BAY, (b + 1) * BAY, y, y + floorH, [h]); windowIn(r, h, { frame: 0x6d7276, leaves: 3, curtain: false }); } box(t, 0, 4 * BAY, y - 0.03, y + 0.18, -0.05, 0.03); } },
+  async house(o, r) { const w = await photo(o.tex ?? 'plastered_wall', o.wall, 2.2, 0.9, 0.9), s = await photo('brushed_concrete', o.sill ?? '#b4a893', 2);
+    for (let f = 0; f < rows; f++) for (let b = 0; b < 4; b++) { const y = f * floorH, x = b * BAY, W = b % 2 ? 1.0 : 1.35, h = [cx(b) - W / 2, cx(b) + W / 2, y + 0.95, y + 2.25]; wallCell(w, x, x + BAY, y, y + floorH, [h]); windowIn(r, h, { frame: o.frame, sill: s, leaves: 2, bars: o.bars ?? 0, shutters: o.shutters, blind: o.blind }); } },
+  async stone(o, r) { const w = await photo('castle_wall_slates', o.wall, 2.6, 1, 1), s = await photo('brushed_concrete', '#b3a68d', 2);
+    for (let f = 0; f < rows; f++) for (let b = 0; b < 4; b++) { const y = f * floorH, x = b * BAY, on = (b + f) % 2 === 0, h = [cx(b) - 0.5, cx(b) + 0.5, y + 1.2, y + 2.9]; wallCell(w, x, x + BAY, y, y + floorH, on ? [h] : []); if (on) { windowIn(r, h, { frame: 0x4a3626, leaves: 2, bars: 1, z: -0.24, curtain: false }); box(s, h[0] - 0.2, h[0], h[2], h[3], -0.05, 0.03); box(s, h[1], h[1] + 0.2, h[2], h[3], -0.05, 0.03); box(s, h[0] - 0.25, h[1] + 0.25, h[3], h[3] + 0.28, -0.05, 0.04); box(s, h[0] - 0.25, h[1] + 0.25, h[2] - 0.14, h[2], -0.05, 0.08); } } },
+  // Ground floors (one row, 4 m tall)
+  async shop(o, r) { const w = await photo('brushed_concrete', '#a79f92', 2.4, 0.9), dark = flat(0x2c2f32, { roughness: 0.4 }), colors = [0x7c2d28, 0x23483f, 0x26364f, 0xb08a3c], sh = await photo('painted_metal_shutter', '#8c9094', 1.6);
+    for (let b = 0; b < 4; b++) { const x = b * BAY, h = [x + 0.25, x + BAY - 0.25, 0.12, 3.0]; wallCell(w, x, x + BAY, 0, floorH, [h]);
+      if (b === 2) box(sh, h[0], h[1], h[2], h[3], -0.2, -0.12);
+      else { glass(r, h[0], h[1], h[2], h[3], -0.24, false); box(dark, h[0], h[1], h[2], h[2] + 0.35, -0.24, -0.14); box(dark, h[0], h[0] + 0.07, h[2], h[3], -0.24, -0.14); box(dark, h[1] - 0.07, h[1], h[2], h[3], -0.24, -0.14); const d = b === 1 ? h[0] + 1.05 : h[1] - 1.05; box(dark, d - 0.04, d + 0.04, h[2], h[3], -0.24, -0.13); box(dark, h[0], h[1], h[3] - 0.5, h[3] - 0.42, -0.24, -0.14);
+        // a lit, blurry shop interior
+        for (let k = 0; k < 5; k++) { const c = document.createElement('canvas'); c.width = c.height = 64; const q = c.getContext('2d'), G = q.createRadialGradient(32, 32, 0, 32, 32, 32); G.addColorStop(0, 'rgba(255,226,170,0.16)'); G.addColorStop(1, 'rgba(255,226,170,0)'); q.fillStyle = G; q.fillRect(0, 0, 64, 64); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; const g = new THREE.PlaneGeometry(1.1, 0.7); g.translate(h[0] + 0.6 + r() * 1.9, 1.5 + r() * 1.0, -0.232 + k * 0.001); scene.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false }))); } }
+      box(flat(colors[b]), h[0], h[1], 3.05, 3.6, -0.02, 0.07); } box(w, 0, 4 * BAY, 3.78, 4.0, -0.05, 0.12); },
+  async entrance(o, r) { const w = await photo('plastered_wall', '#b5a88f', 2.4, 0.7), st = await photo('rustic_stone_wall_02', '#9b9181', 2.2), wood = flat(0x4d3322), steel = await photo('painted_metal_shutter', '#75706a', 1.5);
+    for (let b = 0; b < 4; b++) { const x = b * BAY; let h; if (b === 0) h = [cx(b) - 0.75, cx(b) + 0.75, 0, 2.75]; else if (b === 2) h = [cx(b) - 1.35, cx(b) + 1.35, 0, 2.6]; else h = [cx(b) - 0.7, cx(b) + 0.7, 1.35, 2.75];
+      wallCell(st, x, x + BAY, 0, 1.05, h[2] < 1 ? [[h[0], h[1], 0, 1.05]] : [], 0.03); wallCell(w, x, x + BAY, 1.05, floorH, [[h[0], h[1], Math.max(1.05, h[2]), h[3]]]);
+      if (b === 0) { box(wood, h[0], h[1], 0, 2.1, -0.2, -0.14); for (const k of [0, 1]) for (const [a, c] of [[0.15, 0.95], [1.05, 1.95]]) box(flat(0x3b2718), h[0] + 0.1 + k * 0.75, h[0] + 0.65 + k * 0.75, a, c, -0.14, -0.12); glass(r, h[0], h[1], 2.15, 2.75, -0.18, false); box(wood, h[0], h[1], 2.08, 2.17, -0.2, -0.12); box(flat(0xb59a5a), cx(b) + 0.06, cx(b) + 0.1, 0.95, 1.15, -0.14, -0.08); }
+      else if (b === 2) box(steel, h[0], h[1], 0, h[3], -0.22, -0.15);
+      else { windowIn(r, h, { frame: 0xdedad0, sill: st }); for (let gx = h[0] + 0.08; gx < h[1]; gx += 0.13) box(flat(0x222426), gx - 0.008, gx + 0.008, h[2], h[3], 0.0, 0.016); for (const gy of [0.25, 0.75]) box(flat(0x222426), h[0], h[1], h[2] + (h[3] - h[2]) * gy - 0.012, h[2] + (h[3] - h[2]) * gy + 0.012, 0, 0.018); } }
+    box(st, 0, 4 * BAY, 3.82, 4.0, -0.05, 0.08); },
+};
+
+window.bake = async (style, o, W, H, seed) => {
+  scene = new THREE.Scene(); floorH = o.floor; rows = o.rows; await STYLES[style](o, rng(seed));
+  const w = 4 * BAY, h = rows * floorH; R ??= new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); R.setSize(W, H, false); R.outputColorSpace = THREE.SRGBColorSpace; R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFShadowMap;
+  const cam = new THREE.OrthographicCamera(-w / 2, w / 2, h / 2, -h / 2, 0.1, 30); cam.position.set(w / 2, h / 2, 10); cam.lookAt(w / 2, h / 2, 0);
+  // Ambient occlusion: average many shadowed lights over the hemisphere in front of the wall.
+  const N = 22, rt = new THREE.WebGLRenderTarget(W, H, { type: THREE.FloatType, samples: 4 }), acc = new Float32Array(W * H * 4), buf = new Float32Array(W * H * 4);
+  const L = new THREE.DirectionalLight(0xffffff, 1), base = new THREE.HemisphereLight(0xffffff, 0xb0a898, 0.5); scene.add(L, L.target, base); L.castShadow = true; L.shadow.mapSize.set(2048, 2048); Object.assign(L.shadow.camera, { left: -w * 0.62, right: w * 0.62, top: h * 0.75, bottom: -h * 0.75, near: 1, far: 60 }); L.shadow.bias = -0.0015; L.shadow.normalBias = 0.01; L.target.position.set(w / 2, h / 2, 0);
+  for (let i = 0; i < N; i++) { const u = (i + 0.5) / N, ph = i * 2.399963, cz = Math.sqrt(1 - u * 0.92), sz = Math.sqrt(1 - cz * cz); const d = new THREE.Vector3(Math.cos(ph) * sz, Math.sin(ph) * sz, cz); L.position.copy(L.target.position).addScaledVector(d, 28); L.intensity = 2.95 * (0.72 + 0.5 * d.y); R.setRenderTarget(rt); R.setClearColor(0x15171a, 1); R.render(scene, cam); R.readRenderTargetPixels(rt, 0, 0, W, H, buf); for (let k = 0; k < buf.length; k++) acc[k] += buf[k]; }
+  R.setRenderTarget(null); const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d'), im = x.createImageData(W, H); const enc = (v) => 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055);
+  for (let y = 0; y < H; y++) for (let i = 0; i < W; i++) { const s = ((H - 1 - y) * W + i) * 4, t = (y * W + i) * 4; for (let k = 0; k < 3; k++) im.data[t + k] = enc(Math.min(1, acc[s + k] / N)); im.data[t + 3] = 255; } x.putImageData(im, 0, 0);
+  // Weathering: soft vertical streaks and blotches (tileable), stronger under each floor line.
+  const wr = rng(seed + 1000), wc = document.createElement('canvas'); wc.width = W; wc.height = H; const wx = wc.getContext('2d'); wx.fillStyle = '#fff'; wx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 260 * rows; i++) { const sx = wr() * W, sw = 2 + wr() * 16, y0 = wr() * H, len = (0.15 + wr() * 0.55) * H / rows, a = 0.012 + wr() * 0.045; for (const ox of [0, -W, W]) { const G = wx.createLinearGradient(0, y0, 0, y0 + len); G.addColorStop(0, `rgba(70,62,50,${a})`); G.addColorStop(1, 'rgba(70,62,50,0)'); wx.fillStyle = G; wx.fillRect(sx + ox, y0, sw, len); } }
+  x.globalCompositeOperation = 'multiply'; x.filter = 'blur(2px)'; if (style !== 'office') x.drawImage(wc, 0, 0); x.filter = 'none'; x.globalCompositeOperation = 'source-over';
+  const color = c.toDataURL('image/png');
+  // Normal map: tangent space equals view space for a wall seen straight on.
+  scene.traverse((m) => { if (m.isMesh) { const n = new THREE.MeshNormalMaterial({ normalMap: m.material.normalMap ?? null }); if (m.material.normalScale) n.normalScale.copy(m.material.normalScale); m.material = n; } }); R.shadowMap.enabled = false; R.outputColorSpace = THREE.LinearSRGBColorSpace; R.setSize(W / 2, H / 2, false); R.setClearColor(0x8080ff, 1); R.render(scene, cam); const normal = R.domElement.toDataURL('image/png'); rt.dispose(); scene.traverse((m) => m.geometry?.dispose()); return { color, normal };
+};
+window.ready = true;
+</script>

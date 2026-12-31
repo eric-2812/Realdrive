@@ -34,16 +34,18 @@ Después búscalo en modo Práctica.
 
 | | |
 |---|---|
-| Foto aérea real | El suelo y los tejados llevan la ortofoto real de la zona (hasta 25 cm por píxel), comprimida en DXT1. Se usa la mejor fuente abierta del país: PNOA (España, CC BY 4.0), IGN (Francia, Licence Ouverte), USGS NAIP (EE. UU., dominio público); en el resto del mundo, Esri World Imagery (solo uso personal). |
+| Foto aérea real | El suelo y las azoteas llevan la ortofoto real de la zona (hasta 25 cm por píxel), comprimida en DXT1. Se usa la mejor fuente abierta del país: PNOA (España, CC BY 4.0), IGN (Francia, Licence Ouverte), USGS NAIP (EE. UU., dominio público); en el resto del mundo, Esri World Imagery (solo uso personal). |
 | Relieve LIDAR | En España, Francia y EE. UU. se usa el relieve oficial de alta resolución: IGN MDT05 (5 m), IGN RGE ALTI (1–2 m) y USGS 3DEP (1–3 m). En el resto, Terrain Tiles. En el Garraf, Terrain Tiles se desviaba de media 6 m (hasta 27 m). |
 | Terreno | Malla adaptativa: fina (~1,5 m) junto a carreteras y edificios y gruesa en el resto, sin grietas. El terreno nunca queda por encima del asfalto. Relieve real (Terrain Tiles de AWS: SRTM, NED y otros), aplanada bajo las carreteras y con taludes suaves a los lados. Superficie física `GRASS`. |
-| Carreteras | Asfalto con líneas o sin ellas según el tipo de vía, caminos de tierra (`DIRT`), anchos según `width`/`lanes` de OSM. |
+| Suelo de cerca | La foto aérea se mezcla con texturas de detalle (hierba, tierra, suelo duro, hojarasca) según lo que se ve en ella, con el shader `ksMultilayer`. Los taludes casi verticales llevan muro de piedra o roca. |
+| Horizonte | El paisaje sigue unos 9 km más allá del circuito, con relieve real y foto aérea. Solo visual. |
+| Carreteras | Asfalto con rodadas, parches y grietas, y grano fino de cerca; caminos de tierra (`DIRT`); anchos según `width`/`lanes` de OSM. Las líneas son pintura aparte: se cortan en los cruces, hay líneas de detención y pasos de cebra donde OSM los tiene. |
 | Túneles y puentes | Detectados con las etiquetas `tunnel`/`bridge` de OSM: el túnel va recto bajo la montaña, con paredes y techo; los puentes llevan barandillas. |
 | Edificios del Catastro | En España, donde OpenStreetMap no tiene edificios se completan con el Catastro (INSPIRE): huella oficial y número real de plantas de cada parte del edificio. |
-| Calles | Aceras con bordillo en calles urbanas (cortadas en los cruces, respetando `sidewalk` de OSM) y farolas. Quitamiedos de acero donde el terreno cae junto a la carretera y donde OSM los tiene (`barrier=guard_rail`). |
-| Custom Shaders Patch | `extension/ext_config.ini` con hierba 3D (Grass FX) que crece solo donde la foto aérea es verde. Sin CSP se ignora. |
-| Edificios | Huellas reales de OSM (también multipolígonos con patios), altura por `height`/`building:levels` o por tipo. Fachadas por tipo (viviendas con contraventanas o balcones, ladrillo, oficinas acristaladas, naves, piedra, casas), planta baja con escaparates o portales, ventanas enteras en cada pared, tejados a dos aguas, a cuatro aguas o piramidales (según `roof:shape`) y apoyados en el terreno. Paredes con colisión. |
-| Árboles | Árboles sueltos de OSM y bosques (`landuse=forest`, `natural=wood`), coníferas o frondosas según `leaf_type`, apoyados en la malla del terreno. |
+| Calles | Aceras con bordillo que llegan hasta las fachadas, solo donde hay edificios (cortadas en los cruces, respetando `sidewalk` de OSM), y farolas. En carretera, arcén de grava. Quitamiedos de acero donde el terreno cae junto a la carretera y donde OSM los tiene (`barrier=guard_rail`). |
+| Custom Shaders Patch | `extension/ext_config.ini` con hierba 3D (Grass FX) que crece solo donde la foto aérea es verde, charcos con lluvia (RainFX) y farolas que se encienden de noche. Sin CSP se ignora. |
+| Edificios | Huellas reales de OSM (también multipolígonos con patios), altura por `height`/`building:levels` o por tipo. Fachadas por tipo (viviendas, ladrillo, oficinas acristaladas, naves, piedra, casas) horneadas desde modelos 3D, con ventanas distintas entre sí; balcones con barandilla, cornisas, aleros y chimeneas en 3D; planta baja con escaparates o portales; tejados de teja a dos o cuatro aguas o piramidales (según `roof:shape`) y apoyados en el terreno. Paredes con colisión. |
+| Árboles | Se plantan donde se ven en la foto aérea, además de los árboles sueltos de OSM. Cinco especies y arbustos, según `leaf_type`, latitud y altitud, apoyados en la malla del terreno. |
 | Salida | Parrilla y boxes (`AC_START_n`, `AC_PIT_n`), vuelta rápida y línea de tiempo. |
 | Extras | `ui_track.json`, imagen de vista previa, contorno, minimapa (`map.png` + `map.ini`) y `surfaces.ini`. |
 
@@ -55,7 +57,6 @@ Proyecto joven. El formato KN5 que se genera está verificado (se vuelve a leer 
 
 - Línea de IA (`fast_lane.ai`): de momento no hay rivales de IA, solo Práctica / conducción libre.
 - Exportar a BeamNG.
-- Texturas de satélite o materiales por uso del suelo.
 
 ## Desarrollo
 
@@ -72,8 +73,9 @@ Estructura:
 
 - `src/core/` — generador puro (sin DOM): geometría (`builder.js`), escritor/lector KN5 (`kn5.js`), DDS (`dds.js`), empaquetado del circuito (`acpack.js`).
 - `src/data/` — OpenStreetMap (Overpass), relieve, rutas (OSRM), búsqueda (Nominatim) e importación de archivos.
-- `src/ui/` — mapa (Leaflet), vista 3D (three.js), texturas procedurales, idiomas.
-- `src/worker.js` — la geometría se genera en un Web Worker.
+- `src/ui/` — mapa (Leaflet), vista 3D (three.js), texturas, idiomas.
+- `src/worker.js`, `src/imagery-worker.js`, `src/texture-worker.js` — geometría, fotos aéreas y texturas, en Web Workers.
+- `public/tex/` — texturas ya horneadas. `tools/bake/` — cómo se hacen (fachadas y árboles con three.js, el resto con Python).
 
 ## Datos y licencias
 
@@ -85,7 +87,7 @@ Estructura:
 - Relieve de alta resolución: MDT05 © IGN España (CC BY 4.0), RGE ALTI® © IGN France (Licence Ouverte), USGS 3DEP (dominio público).
 - Edificios en España: Dirección General del Catastro (INSPIRE).
 - Rutas: [OSRM](https://project-osrm.org/) (servidor de demostración). Búsqueda: [Nominatim](https://nominatim.org/).
-- Las texturas se dibujan por código; no hay imágenes de terceros.
+- Texturas y árboles: hechos a partir de materiales y modelos de [Poly Haven](https://polyhaven.com) (CC0, dominio público).
 
 No afiliado a Kunos Simulazioni ni a DrivEarth.
 
@@ -102,10 +104,11 @@ Draw a road or an area on the map; RealDrive builds an Assetto Corsa track with 
 - **Drag and drop** a `.gpx`, `.kml`, `.geojson` or a saved `.realdrive.json` project onto the map.
 - Writes KN5 v5 directly (DDS textures with mipmaps), with physics surfaces, start grid, pits, timing line, minimap and Content Manager previews.
 - Tunnels and bridges come from OSM tags; tunnels get walls and a roof, bridges get railings.
-- Real aerial photos on the ground and roofs: open national orthophotos for Spain (PNOA), France (IGN) and the US (NAIP); Esri World Imagery elsewhere (personal use only).
+- Detailed look: ground textures blended by what the photo shows, facades baked from 3D models, balconies, tiled roofs, road paint that stops at junctions, zebra crossings, trees planted where the photo shows them, and real hills out to the horizon. Textures and trees are made from [Poly Haven](https://polyhaven.com) assets (CC0).
+- Real aerial photos on the ground and flat roofs: open national orthophotos for Spain (PNOA), France (IGN) and the US (NAIP); Esri World Imagery elsewhere (personal use only).
 
 Run it locally with `npm install && npm run dev`. Tests: `npm test`.
 
-Not yet: AI line (`fast_lane.ai`), BeamNG export, satellite textures.
+Not yet: AI line (`fast_lane.ai`), BeamNG export.
 
 Map data © OpenStreetMap contributors (ODbL). Not affiliated with Kunos Simulazioni or DrivEarth.

@@ -46,6 +46,7 @@ export function buildQuery({ box, route, corridor }, { roads = true, buildings =
     parts.push(`way["building"]${f};`);
     parts.push(`relation["building"]["type"="multipolygon"]${f};`);
     parts.push(`way["barrier"="guard_rail"]${f};`);
+    parts.push(`node["highway"="crossing"]["crossing"!~"^(unmarked|no)$"]["crossing:markings"!="no"]${f};`);
   }
   if (trees) {
     parts.push(`way["landuse"="forest"]${f};`);
@@ -90,7 +91,7 @@ function inRing([la, lo], ring) {
 }
 
 export function parseOverpass(json) {
-  const out = { roads: [], buildings: [], forests: [], trees: [], barriers: [] };
+  const out = { roads: [], buildings: [], forests: [], trees: [], barriers: [], crossings: [] };
   for (const el of json.elements || []) {
     const tags = el.tags || {};
     if (el.type === 'relation') {
@@ -106,6 +107,7 @@ export function parseOverpass(json) {
     }
     if (el.type === 'node') {
       if (tags.natural === 'tree') out.trees.push([el.lat, el.lon]);
+      else if (tags.highway === 'crossing') out.crossings.push([el.lat, el.lon]);
       continue;
     }
     if (el.type !== 'way' || !el.geometry) continue;
@@ -192,11 +194,13 @@ function merge(into, part, seen) {
       into[key].push(it);
     }
   }
-  for (const t of part.trees) {
-    const id = 't' + t[0].toFixed(7) + ',' + t[1].toFixed(7);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    into.trees.push(t);
+  for (const key of ['trees', 'crossings']) {
+    for (const t of part[key]) {
+      const id = key[0] + t[0].toFixed(7) + ',' + t[1].toFixed(7);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      into[key].push(t);
+    }
   }
 }
 
@@ -206,7 +210,7 @@ function merge(into, part, seen) {
  */
 export async function fetchOsm(selection, features, { signal, onStatus = () => {}, run = runQuery } = {}) {
   const pieces = splitSelection(selection);
-  const out = { roads: [], buildings: [], forests: [], trees: [], barriers: [] };
+  const out = { roads: [], buildings: [], forests: [], trees: [], barriers: [], crossings: [] };
   const seen = new Set();
   const onRetry = (n, host) => onStatus({ retry: n, host });
   // Two requests at a time: public Overpass servers allow two slots per user.

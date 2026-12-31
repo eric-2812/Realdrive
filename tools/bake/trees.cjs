@@ -1,0 +1,5 @@
+// Bakes trees.json: node trees.cjs <origin> <models url folder> <out dir> [name...]
+const { chromium } = require('playwright'); const fs = require('fs');
+(async () => { const [, , origin, models, out, ...only] = process.argv; const all = JSON.parse(fs.readFileSync(__dirname + '/trees.json')); fs.mkdirSync(out, { recursive: true });
+  const b = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  await Promise.all((only.length ? only : Object.keys(all)).map(async (n) => { const p = await b.newPage(); p.on('pageerror', (e) => console.log(n, 'ERR', e.message)); await p.goto(`${origin}/tools/bake/trees.html?models=${encodeURIComponent(models)}&o=${encodeURIComponent(JSON.stringify(all[n]))}`); await p.waitForFunction(() => window.ready, null, { timeout: 150000 }); const r = await p.evaluate(() => window.result); fs.writeFileSync(`${out}/${n}.png`, Buffer.from(r.png.split(',')[1], 'base64')); fs.writeFileSync(`${out}/${n}.json`, JSON.stringify({ aspect: r.aspect })); console.log(n, r.aspect.toFixed(2)); await p.close(); })); await b.close(); })();

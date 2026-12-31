@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><title>Tree baker</title>
+<!-- Renders a CC0 tree model from the front and the side into a texture for crossed billboards. -->
+<script type=module>
+import * as THREE from '/node_modules/three/build/three.module.js';
+import { GLTFLoader } from '/node_modules/three/examples/jsm/loaders/GLTFLoader.js';
+const q = new URLSearchParams(location.search), o = JSON.parse(q.get('o'));
+const g = (await new GLTFLoader().loadAsync(`${q.get('models')}/${o.model}/${o.model}.gltf`)).scene; g.updateMatrixWorld(true);
+const keep = o.only ? new RegExp(o.only) : null, W = o.w, H = o.h, SS = 2;
+const r = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true }); r.setSize(W * SS, H * SS); r.setClearColor(0, 0); r.outputColorSpace = THREE.SRGBColorSpace; r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap;
+const box = new THREE.Box3(), tint = new THREE.Color(...(o.tint ?? [1, 1, 1]));
+g.traverse((m) => { if (!m.isMesh) return; if (keep && !keep.test(m.name)) { m.visible = false; return; } box.expandByObject(m); const old = m.material, cut = old.alphaTest || (old.transparent ? 0.35 : 0);
+  m.material = new THREE.MeshStandardMaterial({ map: old.map, normalMap: old.normalMap, roughness: 1, side: THREE.DoubleSide, alphaTest: cut, color: cut ? tint : 0xffffff }); m.castShadow = m.receiveShadow = true; m.customDepthMaterial = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: old.map, alphaTest: cut || 0.01 }); });
+const s = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3()), D = s.length(), sc = new THREE.Scene(); sc.add(g);
+sc.add(new THREE.HemisphereLight(0xffffff, 0x8a8c70, 2.5)); const sun = new THREE.DirectionalLight(0xfff2dc, 2.2); sun.position.set(c.x + D * 0.3, c.y + D, c.z + D * 0.5); sun.target.position.copy(c); sun.castShadow = true; sun.shadow.mapSize.set(4096, 4096); Object.assign(sun.shadow.camera, { left: -D / 2, right: D / 2, top: D / 2, bottom: -D / 2, near: 0.01, far: D * 3 }); sun.shadow.bias = -0.002; sun.shadow.normalBias = 0.02; sc.add(sun, sun.target);
+const half = Math.max(s.x, s.z) / 2 * 1.02, out = document.createElement('canvas'); out.width = W * 2; out.height = H; const x = out.getContext('2d'); x.imageSmoothingQuality = 'high';
+[0, Math.PI / 2].forEach((a, i) => { const cam = new THREE.OrthographicCamera(-half, half, s.y / 2, -s.y / 2, 0.01, D * 4); const d = new THREE.Vector3(Math.sin(a), 0, Math.cos(a)); cam.position.copy(c).addScaledVector(d, D * 1.5); cam.lookAt(c); sun.position.copy(c).add(new THREE.Vector3(0, D, 0)).addScaledVector(d, D * 0.55); r.render(sc, cam); x.drawImage(r.domElement, i * W, 0, W, H); });
+window.result = { png: out.toDataURL('image/png'), aspect: (half * 2) / s.y }; window.ready = true;
+</script>

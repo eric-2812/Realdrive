@@ -88,7 +88,7 @@ export function selectionCells(sel) {
  * Cadastre buildings for the parts of the selection where OSM has almost none.
  * Returns {buildings, cells, failed}.
  */
-export async function fetchCatastroGaps(sel, osmBuildings, { signal, onProgress = () => {}, fetchImpl = fetch } = {}) {
+export async function fetchCatastroGaps(sel, osmBuildings, { signal, onProgress = () => {}, fetchImpl = fetch, retryMs = 1200 } = {}) {
   const all = selectionCells(sel);
   // OSM buildings per cell (by first vertex).
   const count = (c) => osmBuildings.reduce((n, b) => {
@@ -98,17 +98,30 @@ export async function fetchCatastroGaps(sel, osmBuildings, { signal, onProgress 
   const gaps = all.filter((c) => count(c) < 4).slice(0, MAX_CELLS);
   const found = new Map();
   let failed = 0, done = 0, next = 0;
-  const worker = async () => {
-    while (next < gaps.length) {
-      const c = gaps[next++];
+  // The service often drops a request: try again, then ask for the cell in four pieces.
+  const load = async (c, tries, split) => {
+    for (let k = 0; k < tries; k++) {
       try {
-        const res = await fetchImpl(`${URL}&BBOX=${c.south.toFixed(6)},${c.west.toFixed(6)},${c.north.toFixed(6)},${c.east.toFixed(6)}`, { signal: withTimeout(signal, 60000) });
+        const res = await fetchImpl(`${URL}&BBOX=${c.south.toFixed(6)},${c.west.toFixed(6)},${c.north.toFixed(6)},${c.east.toFixed(6)}`, { signal: withTimeout(signal, 45000) });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         for (const b of parseBuildingParts(await res.text())) found.set(b.id, b);
+        return true;
       } catch (e) {
         if (signal?.aborted) throw e;
-        failed++;
+        await new Promise((r) => setTimeout(r, retryMs * (k + 1)));
       }
+    }
+    if (!split) return false;
+    const la = (c.south + c.north) / 2, lo = (c.west + c.east) / 2;
+    let ok = true;
+    for (const q of [[c.south, la, c.west, lo], [c.south, la, lo, c.east], [la, c.north, c.west, lo], [la, c.north, lo, c.east]]) {
+      if (!(await load({ south: q[0], north: q[1], west: q[2], east: q[3] }, 1, false))) ok = false;
+    }
+    return ok;
+  };
+  const worker = async () => {
+    while (next < gaps.length) {
+      if (!(await load(gaps[next++], 2, true))) failed++;
       onProgress(++done, gaps.length);
     }
   };

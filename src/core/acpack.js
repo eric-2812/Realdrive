@@ -21,44 +21,79 @@ const shading = (ambient, diffuse, specular = 0.05, exp = 8) => [
   { name: 'ksAlphaRef', a: 0 },
 ];
 
-/** Materials used by the builder, with the texture each one samples. */
-export const MATERIALS = {
-  grass: { texture: 'rd_grass.dds', properties: shading(0.42, 0.4, 0.02, 4) },
-  asphalt_lines: { texture: 'rd_asphalt_lines.dds', properties: shading(0.4, 0.4, 0.08, 12) },
-  asphalt: { texture: 'rd_asphalt.dds', properties: shading(0.4, 0.4, 0.08, 12) },
-  dirt: { texture: 'rd_dirt.dds', properties: shading(0.42, 0.42, 0.02, 4) },
-  wall_a: { texture: 'rd_wall_a.dds', properties: shading(0.42, 0.45, 0.05, 8) },
-  wall_b: { texture: 'rd_wall_b.dds', properties: shading(0.42, 0.45, 0.05, 8) },
-  wall_c: { texture: 'rd_wall_c.dds', properties: shading(0.42, 0.45, 0.05, 8) },
-  roof_flat: { texture: 'rd_roof_flat.dds', properties: shading(0.4, 0.4, 0.05, 8) },
-  roof_tiles: { texture: 'rd_roof_tiles.dds', properties: shading(0.4, 0.4, 0.05, 8) },
-  concrete: { texture: 'rd_concrete.dds', properties: shading(0.38, 0.42, 0.05, 8) },
-  rail: { texture: 'rd_rail.dds', properties: shading(0.42, 0.45, 0.3, 30) },
-  fac_res_a: { texture: 'rd_fac_res_a.dds', properties: shading(0.42, 0.45, 0.04, 8) },
-  fac_res_b: { texture: 'rd_fac_res_b.dds', properties: shading(0.42, 0.45, 0.04, 8) },
-  fac_brick: { texture: 'rd_fac_brick.dds', properties: shading(0.42, 0.45, 0.03, 6) },
-  fac_office: { texture: 'rd_fac_office.dds', properties: shading(0.4, 0.42, 0.25, 30) },
-  fac_industrial: { texture: 'rd_fac_industrial.dds', properties: shading(0.42, 0.45, 0.15, 16) },
-  fac_house_a: { texture: 'rd_fac_house_a.dds', properties: shading(0.42, 0.45, 0.03, 6) },
-  fac_house_b: { texture: 'rd_fac_house_b.dds', properties: shading(0.42, 0.45, 0.03, 6) },
-  fac_house_c: { texture: 'rd_fac_house_c.dds', properties: shading(0.42, 0.45, 0.03, 6) },
-  fac_stone: { texture: 'rd_fac_stone.dds', properties: shading(0.42, 0.45, 0.03, 6) },
-  gnd_shop: { texture: 'rd_gnd_shop.dds', properties: shading(0.42, 0.45, 0.12, 20) },
-  gnd_res: { texture: 'rd_gnd_res.dds', properties: shading(0.42, 0.45, 0.05, 8) },
-  sidewalk: { texture: 'rd_sidewalk.dds', properties: shading(0.42, 0.45, 0.04, 6) },
-  kerb: { texture: 'rd_kerb.dds', properties: shading(0.42, 0.45, 0.04, 6) },
-  guardrail: { texture: 'rd_guardrail.dds', properties: shading(0.4, 0.45, 0.35, 24) },
-  lamp: { texture: 'rd_lamp.dds', properties: shading(0.35, 0.4, 0.3, 20) },
-  tree_broad: { texture: 'rd_tree_broad.dds', shader: 'ksPerPixelAT', alphaTested: true, properties: shading(0.5, 0.35, 0, 1) },
-  tree_conifer: { texture: 'rd_tree_conifer.dds', shader: 'ksPerPixelAT', alphaTested: true, properties: shading(0.5, 0.35, 0, 1) },
-  tree: { texture: 'rd_tree.dds', shader: 'ksPerPixelAT', alphaTested: true, properties: shading(0.5, 0.35, 0, 1) },
-};
+// Texture names are the files in public/tex; on disk in the KN5 they are "rd_<name>.dds".
+const plain = (tex, props) => ({ maps: { txDiffuse: tex }, properties: props });
+const bumpy = (tex, props) => ({
+  maps: { txDiffuse: tex, txNormal: tex + '_n' },
+  shader: 'ksPerPixelNM',
+  properties: [...props, { name: 'fresnelC', a: 0 }, { name: 'fresnelEXP', a: 5 }, { name: 'fresnelMaxLevel', a: 0 }, { name: 'isAdditive', a: 0 }, { name: 'nmObjectSpace', a: 0 }],
+});
+/**
+ * ksMultilayer: colour = txDiffuse x (detail textures weighted by txMask) x magicMult.
+ * Details repeat every 1/mult metres in world space and average mid grey, so with
+ * magicMult 2 the big texture keeps its colour and gains fine grain up close.
+ */
+const layered = (diffuse, mask, details, repeats, props) => ({
+  maps: { txDiffuse: diffuse, txMask: mask, txDetailR: details[0], txDetailG: details[1], txDetailB: details[2], txDetailA: details[3] },
+  shader: 'ksMultilayer',
+  properties: [...props, ...['multR', 'multG', 'multB', 'multA'].map((name, i) => ({ name, a: 1 / repeats[i] })), { name: 'magicMult', a: 2 }],
+});
+const road = (tex, detail, repeat, spec) => layered(tex, 'mask_r', [detail, detail, detail, detail], [repeat, repeat, repeat, repeat], shading(0.42, 0.42, spec, 14));
+const cutout = (tex, props) => ({ maps: { txDiffuse: tex }, shader: 'ksPerPixelAT', alphaTested: true, cutout: true, properties: props });
+const overlay = (tex, props) => ({ maps: { txDiffuse: tex }, blend: true, cutout: true, properties: props });
+const wall = shading(0.44, 0.46, 0.03, 8);
+const leaf = shading(0.5, 0.36, 0, 1);
 
-/** Material for an aerial-photo terrain chunk ("photo_<cx>_<cz>"). */
+/** Materials used by the builder. */
+export const MATERIALS = {
+  grass: plain('grass', shading(0.42, 0.42, 0.02, 4)),
+  asphalt_lines: road('road_main', 'detail_asphalt', 2.2, 0.07),
+  asphalt: road('road_minor', 'detail_asphalt', 2.2, 0.06),
+  dirt: road('road_dirt', 'detail_gravel', 2.6, 0.02),
+  verge: overlay('verge', shading(0.42, 0.42, 0.02, 4)),
+  paint: overlay('paint', shading(0.44, 0.44, 0.1, 20)),
+  sidewalk: plain('sidewalk', shading(0.43, 0.44, 0.04, 8)),
+  kerb: plain('kerb', shading(0.43, 0.44, 0.04, 8)),
+  concrete: plain('concrete', shading(0.42, 0.44, 0.04, 8)),
+  roof_flat: plain('roof_flat', shading(0.42, 0.43, 0.03, 8)),
+  roof_tiles: plain('roof_tiles_a', shading(0.42, 0.44, 0.05, 10)),
+  roof_tiles_b: plain('roof_tiles_b', shading(0.42, 0.44, 0.05, 10)),
+  fac_brick: bumpy('fac_brick', wall),
+  fac_stone: bumpy('fac_stone', wall),
+  fac_industrial: bumpy('fac_industrial', shading(0.42, 0.45, 0.15, 16)),
+  gnd_res: bumpy('gnd_res', wall),
+  gnd_shop: plain('gnd_shop', shading(0.42, 0.45, 0.12, 20)),
+  fac_office: plain('fac_office', shading(0.4, 0.42, 0.28, 30)),
+  rail: plain('rail', shading(0.42, 0.45, 0.3, 30)),
+  guardrail: plain('guardrail', shading(0.4, 0.45, 0.35, 24)),
+  lamp: plain('lamp', shading(0.38, 0.42, 0.3, 20)),
+  lamp_glass: plain('lamp_glass', shading(0.6, 0.5, 0.2, 20)),
+  railing: cutout('railing', shading(0.4, 0.42, 0.2, 16)),
+  backdrop: plain('backdrop', shading(0.45, 0.45, 0, 4)),
+  backdrop_near: plain('backdrop_near', shading(0.45, 0.45, 0, 4)),
+  scarp_wall: plain('scarp_wall', shading(0.42, 0.44, 0.02, 4)),
+  scarp_rock: plain('scarp_rock', shading(0.42, 0.44, 0.02, 4)),
+  tree_pine: cutout('tree_pine', leaf),
+  tree_fir: cutout('tree_fir', leaf),
+  tree_oak: cutout('tree_oak', leaf),
+  tree_broad: cutout('tree_broad', leaf),
+  tree_street: cutout('tree_street', leaf),
+  bush: cutout('bush', leaf),
+};
+for (const n of ['fac_res_a', 'fac_res_b', 'fac_res_c', 'fac_res_d', 'fac_house_a', 'fac_house_b', 'fac_house_c']) MATERIALS[n] = plain(n, wall);
+
+const PHOTO = /^photo_(-?\d+_-?\d+)$/;
+/** Material for a name; "photo_<cx>_<cz>" is an aerial-photo terrain chunk. */
 export function materialSpec(name) {
   if (MATERIALS[name]) return MATERIALS[name];
-  if (/^photo_-?\d+_-?\d+$/.test(name)) return { texture: `rd_${name}.dds`, properties: shading(0.45, 0.45, 0.02, 4) };
-  return null;
+  const m = PHOTO.exec(name);
+  if (!m) return null;
+  return layered(name, 'mask_' + m[1], ['detail_grass', 'detail_soil', 'detail_hard', 'detail_litter'], [2.7, 3.1, 2.3, 3.7], shading(0.45, 0.45, 0.02, 4));
+}
+
+/** Every texture name needed by a set of materials. */
+export function texturesFor(materials) {
+  return [...new Set(materials.flatMap((m) => Object.values(materialSpec(m)?.maps || {})))];
 }
 
 export const SURFACES = [
@@ -85,7 +120,7 @@ export function slugify(name) {
  */
 export function cspConfig(materialNames) {
   const terrain = materialNames.filter((n) => n === 'rd_grass' || n.startsWith('rd_photo_'));
-  const roads = materialNames.filter((n) => /^rd_(asphalt|dirt|sidewalk|kerb|concrete)/.test(n));
+  const roads = materialNames.filter((n) => /^rd_(asphalt|dirt|sidewalk|kerb|concrete|verge)/.test(n));
   const photo = terrain.some((n) => n.startsWith('rd_photo_'));
   if (!terrain.length) return null;
   return `; RealDrive: settings for Custom Shaders Patch (ignored without CSP)
@@ -107,7 +142,27 @@ SHAPE_SIZE = 1.0
 SHAPE_TIDY = 0.0
 SHAPE_CUT = 0.2
 SHAPE_WIDTH = 1.0
-`;
+
+; rain: puddles on the asphalt, no shine on fields, slippery paint
+[RAIN_FX]
+PUDDLES_MATERIALS = ${roads.filter((n) => n.startsWith('rd_asphalt')).join(', ')}
+SOAKING_MATERIALS = ${roads.filter((n) => n.startsWith('rd_asphalt')).join(', ')}
+ROUGH_MATERIALS = ${[...terrain, ...materialNames.filter((n) => /^rd_(dirt|verge|scarp|tree_|bush|backdrop)/.test(n))].join(', ')}
+LINES_MATERIALS = rd_paint
+${materialNames.includes('rd_lamp_glass') ? `
+; street lamps light up at night
+[LIGHT_SERIES_0]
+MATERIALS = rd_lamp_glass
+OFFSET = 0, -0.1, 0
+DIRECTION = 0, -1, 0
+COLOR = 1, 0.78, 0.5, 14
+SPOT = 130
+SPOT_SHARPNESS = 0.3
+RANGE = 22
+RANGE_GRADIENT_OFFSET = 0.2
+FADE_AT = 260
+FADE_SMOOTH = 60
+` : ''}`;
 }
 
 function surfacesIni() {
@@ -164,6 +219,7 @@ DRAWING_SIZE=10
  */
 export function buildScene(track, id) {
   const used = [...new Set(track.meshes.map((m) => m.material))];
+  const SLOTS = ['txDiffuse', 'txNormal', 'txMask', 'txDetailR', 'txDetailG', 'txDetailB', 'txDetailA'];
   const materials = used.map((name) => {
     const spec = materialSpec(name);
     if (!spec) throw new Error('Unknown material ' + name);
@@ -171,10 +227,10 @@ export function buildScene(track, id) {
       name: 'rd_' + name,
       shader: spec.shader || 'ksPerPixel',
       alphaTested: !!spec.alphaTested,
-      blendMode: 0,
+      blendMode: spec.blend ? 1 : 0,
       depthMode: 0,
       properties: spec.properties,
-      samplers: [{ name: 'txDiffuse', slot: 0, texture: spec.texture }],
+      samplers: SLOTS.filter((k) => spec.maps[k]).map((k, slot) => ({ name: k, slot, texture: `rd_${spec.maps[k]}.dds` })),
     };
   });
   const children = [];
@@ -187,8 +243,8 @@ export function buildScene(track, id) {
       name,
       mesh: m,
       material: used.indexOf(m.material),
-      castShadows: true,
-      transparent: false,
+      castShadows: !materialSpec(m.material).blend && !m.material.startsWith('backdrop'),
+      transparent: !!materialSpec(m.material).blend,
     });
   }
   const sp = track.spawns;
@@ -204,7 +260,7 @@ export function buildScene(track, id) {
   return {
     root: { name: id, children },
     materials,
-    textureNames: used.map((n) => materialSpec(n).texture),
+    textureNames: texturesFor(used).map((n) => `rd_${n}.dds`),
   };
 }
 

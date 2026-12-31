@@ -1,16 +1,26 @@
 // Minimal uncompressed DDS encoder (32-bit BGRA with a full mipmap chain).
 // Assetto Corsa reads DDS natively, and the mipmaps keep distant roads from shimmering.
 
-export function encodeDDS(rgba, width, height) {
+/**
+ * @param {{cutout?: boolean, weights?: boolean}} [opts] cutout: for alpha-tested textures (leaves, railings).
+ *   Each mip keeps the same share of visible pixels, so trees don't thin out far away.
+ *   weights: the four channels are unrelated numbers, so average each on its own.
+ */
+export function encodeDDS(rgba, width, height, { cutout = false, weights = false } = {}) {
   const levels = [];
   let w = width, h = height, data = rgba;
   for (;;) {
     levels.push({ w, h, data });
     if (w === 1 && h === 1) break;
     const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1);
-    data = downsample(data, w, h, nw, nh);
+    data = downsample(data, w, h, nw, nh, weights);
     w = nw;
     h = nh;
+  }
+  if (cutout) {
+    for (const l of levels) if (l.data === rgba) l.data = rgba.slice();
+    keepCoverage(levels);
+    bleedColour(levels);
   }
   const bodySize = levels.reduce((s, l) => s + l.w * l.h * 4, 0);
   const out = new Uint8Array(128 + bodySize);
@@ -46,23 +56,57 @@ export function encodeDDS(rgba, width, height) {
   return out;
 }
 
-function downsample(src, w, h, nw, nh) {
+const CUT = 77; // alpha the game's cut-out shader treats as the edge (0.3)
+
+function keepCoverage(levels) {
+  const share = (d, k) => {
+    let n = 0;
+    for (let i = 3; i < d.length; i += 4) if (d[i] * k >= CUT) n++;
+    return n / (d.length / 4);
+  };
+  const want = share(levels[0].data, 1);
+  for (const { w, h, data } of levels.slice(1)) {
+    if (w < 4 || h < 4) continue;
+    let lo = 0.5, hi = 6;
+    for (let i = 0; i < 10; i++) {
+      const m = (lo + hi) / 2;
+      if (share(data, m) < want) lo = m;
+      else hi = m;
+    }
+    for (let i = 3; i < data.length; i += 4) data[i] = Math.min(255, data[i] * hi);
+  }
+}
+
+/** Give fully transparent pixels the colour of their surroundings (no dark outlines). */
+function bleedColour(levels) {
+  for (let k = levels.length - 2; k >= 0; k--) {
+    const { w, h, data } = levels[k], up = levels[k + 1];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (data[i + 3]) continue;
+      const j = (Math.min(up.h - 1, y >> 1) * up.w + Math.min(up.w - 1, x >> 1)) * 4;
+      data[i] = up.data[j]; data[i + 1] = up.data[j + 1]; data[i + 2] = up.data[j + 2];
+    }
+  }
+}
+
+function downsample(src, w, h, nw, nh, weights) {
   const dst = new Uint8ClampedArray(nw * nh * 4);
   const sx = w / nw, sy = h / nh;
   for (let y = 0; y < nh; y++) {
     for (let x = 0; x < nw; x++) {
-      let r = 0, g = 0, b = 0, a = 0, n = 0;
+      let r = 0, g = 0, b = 0, a = 0, sum = 0, n = 0;
       for (let dy = 0; dy < sy; dy++) {
         for (let dx = 0; dx < sx; dx++) {
           const i = ((y * sy + dy) * w + (x * sx + dx)) * 4;
           // Alpha-weighted so transparent pixels don't darken the edges of leaves.
-          const al = src[i + 3];
-          r += src[i] * al; g += src[i + 1] * al; b += src[i + 2] * al; a += al; n++;
+          const al = weights ? 1 : src[i + 3];
+          r += src[i] * al; g += src[i + 1] * al; b += src[i + 2] * al; a += src[i + 3]; sum += al; n++;
         }
       }
       const o = (y * nw + x) * 4;
-      if (a > 0) {
-        dst[o] = r / a; dst[o + 1] = g / a; dst[o + 2] = b / a;
+      if (sum > 0) {
+        dst[o] = r / sum; dst[o + 1] = g / sum; dst[o + 2] = b / sum;
       }
       dst[o + 3] = a / n;
     }

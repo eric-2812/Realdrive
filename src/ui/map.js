@@ -89,7 +89,7 @@ export class MapEditor {
     this.route = p.route || this.waypoints;
     this.snapped = !!p.snapped;
     this.box = p.box || null;
-    this.start = p.start || null;
+    this.start = p.start || (this.box ? [(this.box.south + this.box.north) / 2, (this.box.west + this.box.east) / 2] : null);
     if (p.corridor) this.corridor = p.corridor;
     this.redraw();
     this.fit();
